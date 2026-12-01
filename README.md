@@ -34,23 +34,57 @@ showcase: nothing on the wire depends on it.
 
 Building from a checkout, or running the tests? See [DEVELOPMENT.md](DEVELOPMENT.md).
 
-## Install
+## Getting started
+
+A session another session can talk to, one command per step.
 
 ```bash
-cargo install --path cli                              # the bus, as `msgq`
+git clone https://github.com/autonomous-toaster/pi-msgq && cd pi-msgq
+cargo install --path cli                   # the bus, as `msgq`
+(cd extension && npm install)              # the native binding the extension reads the bus with
+msgq keygen                                # this machine's signing key, and its fingerprint
+msgq trust add --self                      # anchor that key, so your own records read as trusted
+pi install "$PWD/extension"                # load the extension in every session from now on
+export MSGQ_POLICY=honor                   # put this in ~/.zshrc: sessions honour their messages
 ```
 
-The extension is **loaded**, not installed:
+Then open two sessions and name them. The name *is* the address:
 
 ```bash
-pi -e /path/to/pi-msgq/extension
+pi --name alpha                            # one terminal
+pi --name beta                             # another
 ```
 
-Start a session worth talking to:
+`MSGQ_POLICY=honor` is what makes a session answerable, for every session started from that shell.
+The default, `display`, shows incoming messages and never starts a turn; `--msgq-policy honor`
+overrides the environment for one invocation. A misspelled value is refused rather than quietly
+ignored — the extension stays off until it is fixed.
+
+Under `honor`, anything that can write the bus can start a turn in your session, and a `command`
+record lands as input. Narrow it with `MSGQ_ALLOW=session/alpha,session/beta` — comma-separated
+sender addresses, and no list at all means any sender. (Shell publishes speak as `cli/<you>@<host>`,
+so a list of sessions keeps them display-only.) For knowing *who* sent something, use the trust
+layer, which `MSGQ_ALLOW` is deliberately not.
+
+Either session can reach the other with its `peers` tool, and a shell can reach them both:
 
 ```bash
-pi -e ./extension --msgq-policy honor --name planner
+msgq sessions                              # who is live, and where
+msgq publish session/beta "the suite is green"
 ```
+
+That message appears in beta's transcript. Nothing else is configured: no daemon, no port, no
+service — `~/.pi/agent/msgq/msgq.db` is the bus, and every client opens that same file.
+
+Two more things worth the keystrokes:
+
+- **`msgq keygen` before `msgq trust add --self`.** The first publish would create the key anyway,
+  but `trust add --self` anchors a key that must already exist, and keygen prints the fingerprint
+  you compare with a peer out of band.
+- **Trust is per bus.** Anchors sit beside the keyring, keyed by the database, so pointing `--db`
+  elsewhere means trusting again there; `msgq trust` names the bus and the file. And
+  `pi -e /path/to/pi-msgq/extension` loads the extension for one invocation instead of the
+  `pi install` above.
 
 ## Several sessions, one question
 
@@ -196,7 +230,8 @@ msgq ask session/planner "what does this repository do?"
 ```
 
 The maki agent gets a `msgq` tool to send, reply and list peers; `/peers me` reports the address
-and bus state. `--with-offset` on `msgq read`/`follow` is what lets it name a record for a reply.
+and bus state. Every record `msgq read`/`follow` prints carries its topic, its offset and its trust
+verdict beside it, which is what lets the agent name a record for a reply.
 
 Two maki instances can share `name`: each sends as its own `session/<session-id>`, listens there
 as well, and follows with a consumer of `maki#<session-id>`, so a shared alias fans out to all of
@@ -214,17 +249,17 @@ One product, two engines, and a deployment runs exactly one of them:
 | reach | the machine that holds the file | every machine that can reach the server |
 | identity | file permissions; the sender is a claim | a credential the server checks |
 | retention | a declared window, default one hour | the same window |
-| bodies | plaintext unless you set a passphrase ([sealing](#sealing-message-bodies)) | the same |
+| bodies | sealed to their recipients ([sealing](#sealing-a-body-to-a-recipient)) | the same |
 
 Nothing synchronises the two: there is no relay, no bridge and no dual write. Pick one and point
 every session at it.
 
 ```bash
 export MSGQ_DB=./msgq.db                                  # local: one file
-msgq publish group/standup "hi"
+msgq publish session/standup "hi"
 
 export MSGQ_DB_URI=postgres://bus@db.internal/msgq        # shared: one server
-msgq publish group/standup "hi"
+msgq publish session/standup "hi"
 ```
 
 `--db` still takes either form when one command needs to say so explicitly. `MSGQ_DB_URI` wins over
@@ -241,7 +276,7 @@ The credential is `MSGQ_TOKEN` or `~/.config/msgq/token`; `msgq db info` says wh
 accepted, and never prints it.
 
 Presence and the roster are per scope: set `MSGQ_SCOPE` and a session advertises on
-`group/<scope>/presence`, so two teams on one server do not read each other's participants.
+`session/<scope>/presence`, so two teams on one server do not read each other's participants.
 
 ### Getting started with SQLite
 
@@ -251,7 +286,7 @@ Five minutes, one file, two sessions on the same machine.
 
 ```bash
 export MSGQ_DB=~/msgq.db
-msgq publish group/standup "hello"
+msgq publish session/standup "hello"
 ```
 
 Nothing else is needed: no server, no schema, no migration. `msgq db info` says what the file is
@@ -260,7 +295,7 @@ and whether it was created by this command.
 **2. Who is who: file permissions.** This backend has no identities and no credential — that is the
 whole of its trust model, and it is worth saying plainly rather than implying more:
 
-- anyone who can read the file can read every plaintext record in it; set a passphrase and
+- anyone who can read the file can read the envelope but not a sealed body; seal to a recipient and
   the bodies are sealed, but the envelope, the addresses and the senders stay readable;
 - anyone who can write the file can publish anything, **including a `from` that is not theirs**. A
   record's sender on this backend is a claim, not a fact.
@@ -273,15 +308,15 @@ for exactly that reason.
 
 ```bash
 export MSGQ_DB=~/msgq.db
-export MSGQ_SCOPE=standup      # optional: presence and the roster become group/standup/presence
+export MSGQ_SCOPE=standup      # optional: presence and the roster become session/standup/presence
 ```
 
 **4. Check it before trusting it.**
 
 ```bash
 msgq db info      # backend: local, credential: none (the local bus trusts file permissions …)
-msgq publish group/standup "hello"
-msgq read group/standup --from-start
+msgq publish session/standup "hello"
+msgq read session/standup --from-start
 msgq sessions     # who advertised themselves, in this scope
 ```
 
@@ -312,11 +347,11 @@ hash. The identity names a **principal** — a user, not an address — and its 
 that user may reach:
 
 ```bash
-psql "$MSGQ_DB_URI" -tAc "SELECT msgq.register_identity('alice', ARRAY['session/alice', 'group/standup'])"
+psql "$MSGQ_DB_URI" -tAc "SELECT msgq.register_identity('alice', ARRAY['session/alice', 'session/standup'])"
 # → the token, printed once. Put it in ~/.config/msgq/token, chmod 600.
 ```
 
-`group/standup` covers everything beneath it, and nothing outside it. A record may speak as any
+`session/standup` covers everything beneath it, and nothing outside it. A record may speak as any
 participant address inside those scopes — `session/alice/sub`, `cli/alice@laptop` — because one
 credential serves every session of that user. A claim outside them is **refused** and stores nothing:
 there is no address the bus could rewrite it to, and a room is not a sender either.
@@ -338,9 +373,9 @@ export MSGQ_SCOPE=standup
 
 ```bash
 msgq db info        # backend: shared, credential: accepted as alice,
-                    # identity: alice (scopes: group/standup, session/alice), retention_s: 3600
-msgq publish group/standup "hello"
-msgq read group/standup --from-start
+                    # identity: alice (scopes: session/standup, session/alice), retention_s: 3600
+msgq publish session/standup "hello"
+msgq read session/standup --from-start
 ```
 
 `credential: none (no identity is registered …)` means the server has no identities yet, so it
@@ -356,30 +391,97 @@ shared room cannot erase another member's history — and it is the only thing a
 retention watermark. The engine's own tables are not readable or writable by the runtime role at all:
 every operation passes through a function that resolves the credential first.
 
-## Sealing message bodies
+## Sealing a body to a recipient
 
-Both engines store what they are given. Configure a passphrase and the **body** is sealed on the way
-in and opened on the way out; the envelope is left alone so routing still works.
+Both engines store what they are given. A body can be sealed to the people who should read it, and
+the envelope stays readable so routing, the roster and acknowledgements keep working.
 
 ```bash
-export MSGQ_PASSPHRASE="correct horse battery staple"    # or MSGQ_PASSPHRASE_FILE=/run/secrets/msgq
-msgq publish group/standup "the plan is tomorrow"
-msgq read group/standup --from-start                     # opened for you, transparently
+msgq publish session/alice-1 "the plan is tomorrow"   # sealed to alice, and to you
+msgq read session/alice-1 --from-start --json | jq -c .record | msgq open --json
 ```
 
-- One key per principal, derived from the passphrase with scrypt. The key is never stored, so a copy
-  of the bus file opens nothing; `MSGQ_KEY_SALT` names the derivation and `db info` prints the first
-  bytes of its hash as the **key identifier**, which tells two keys apart without revealing either.
-- `aes-256-gcm` with a fresh nonce per record. The algorithm and the identifier travel in the
-  record's metadata, so a reader that does not know the algorithm preserves the record and treats the
-  body as opaque rather than guessing.
-- Address, sender, type and offset stay readable, because routing, the roster and acknowledgements
-  need them. Presence and acknowledgement bodies are never sealed.
-- A body that does not open is an error, not content: `msgq read` exits non-zero, prints no body and
-  names the key identifier; the extension reports it, starts no turn and publishes no acknowledgement,
-  and the session keeps running.
-- A stream may hold plaintext and sealed records side by side, so turning encryption on does not
-  orphan the history that came before it.
+- **A record is sealed to its recipient and its sender**, so a session reads back what it sent. The
+  body is sealed once with a fresh content key; that key is wrapped once per recipient, under a key
+  agreed with that recipient and its own ephemeral X25519.
+- **The keys come from the file you already have.** The seed in `~/.config/msgq/keys/<principal>.key`
+  derives the ed25519 key that signs and, under its own label, the X25519 key that agrees. One file,
+  one fingerprint to compare.
+- **Every signed record carries its sender's agreement key** in `meta.sig.agree`, inside the bytes the
+  signature covers — so a key is found on any record that principal wrote. No directory, it works
+  with the peer offline, and substituting the key breaks the signature.
+- **`msgq open`** answers one outcome per record: the opened record, the recipients it is sealed to, or
+  an algorithm this build lacks. A record sealed to somebody else is a fact about the record, not a
+  failure of the read. `read` already opens what it can, so this verb is for bytes obtained
+  elsewhere — which is exactly the extension's case, and why it is the extension that calls it.
+- **A party address is always sealed.** A `session/...` or `cli/...` address is sealed to it and to its
+  sender; `--seal-to <address>` seals to a named participant as well. A publish to a party whose
+  agreement key is unknown fails, naming the address: a participant advertises its key on its presence
+  record, so an unknown key means nobody is there. There is no plaintext escape and no fallback.
+- **Replacing a key archives it** as `<principal>.<date>.key.retired`, because a record sealed under it
+  stays sealed under it forever; `msgq open` tries the archive, so history keeps opening after a
+  rotation.
+
+### One scheme, no other
+
+There is no passphrase scheme any more. `MSGQ_PASSPHRASE`, `MSGQ_PASSPHRASE_FILE` and `MSGQ_KEY_SALT` are
+not read: a key is a principal's own, or it is agreed for one record. A body is sealed to its recipients
+or it is not sealed at all, and the only unsealed address is the roster.
+
+## Trusting a sender
+
+A bus can say who *wrote* a record — on a shared server it checks the caller's scopes and stamps the
+sender itself. It cannot say who a sender *is*, because whoever runs the database could stamp
+anything. So the reader decides, and it decides from a key it was given out of band:
+
+```bash
+msgq keygen                              # a key for this machine; prints its fingerprint
+msgq fingerprint                         # the short form a peer compares
+msgq trust add alice SHA256:9fA2...       # pin a peer you have spoken to
+msgq trust                               # what is trusted here, and where each anchor came from
+msgq trust rotate alice SHA256:1c3d...    # replace a key; the old one stops being believed
+msgq trust revoke alice
+msgq verify                              # verdicts for records handed in on stdin
+```
+
+Every record is printed with a verdict beside it — `trusted`, `unverified`, or `refused` with a
+reason — and the record itself stays exactly the bytes the bus stored:
+
+```json
+{ "topic": "session/standup", "offset": 4, "created_at": 1763...,
+  "verdict": { "state": "unverified", "fingerprint": "SHA256:...", "reason": "no anchor for this key" },
+  "record": { "v": 1, "type": "prompt", "from": "session/alice-1", "to": "session/standup", ... } }
+```
+
+- `unverified` is a settled state, not a defect: a peer you have not pinned is still readable, and
+  stays unverified however many times it speaks. Only `msgq trust` changes that, and nothing on the
+  bus can ask for it.
+- Trust is recorded against one bus. An anchor for the shared server does not travel to a file bus,
+  and `msgq trust` names the bus it is talking about.
+- Three layers decide, most transient first: `MSGQ_TRUST` for one invocation, the pi session's own
+  anchors, then the keyring on disk (`~/.config/msgq/trust/<bus-id>/anchors.json`). When two layers
+  name different fingerprints for one principal, the more transient one is used and the disagreement
+  is reported — never resolved quietly.
+- `msgq trust rotate` counts the retained records it makes unreadable, because rotation is the one
+  trust act that destroys value: a record signed by a retired key is `refused`, not quietly demoted.
+- `MSGQ_INSECURE=1` permits reading records that carry no signature at all, for one invocation.
+  Records with no usable signature are refused by default, and nothing is exempt: presence and
+  acknowledgements are signed too, because they are what a reader routes and acknowledges on.
+- A client that reads the bus itself — the pi extension does — asks `msgq verify` for the verdict
+  rather than carrying its own copy of the check, so one implementation decides what a record is:
+
+  ```bash
+  msgq read session/standup --from-start --json | jq -c .record | msgq verify --json
+  ```
+
+- **Trusting yourself** needs no out-of-band channel: `msgq trust add --self` reads the key this
+  machine signs with, records it, and prints the principal and fingerprint so you can compare them. A
+  fingerprint naming any other key is refused — a session whose own records read unverified is a
+  mistake dressed as a decision. Anchors are per bus, so pin yourself on each bus you use.
+
+One thing this deliberately does not do: tell two sessions of the same principal apart. A key belongs
+to a principal, so a sibling session that holds the same key can still speak as its neighbour. Trust
+is about peers, not about yourself.
 
 ## Completion
 
@@ -461,13 +563,17 @@ just completions
 | Symptom | Likely cause |
 |---|---|
 | Nothing arrives in a session | the wrong address. `msgq consumers` shows what it follows |
-| A message appears but the agent ignores it | the default `display` policy. Start with `--msgq-policy honor` |
-| A peer does nothing when messaged | its trust list excludes you, or its policy is `display` |
+| A message appears but the agent ignores it | the default `display` policy — a dimmed record was shown, not acted on. Start with `--msgq-policy honor` |
+| A peer does nothing when messaged | its allowlist excludes you, or its policy is `display` |
 | `msgq disabled` in the session | the bus could not be opened — check `MSGQ_DB` |
 | `no credential was presented` | the server has identities; set `MSGQ_TOKEN` or write the identity file |
 | `is outside the scopes of` | the credential may not write, read or prune that address |
 | `invalid value ... possible values` | a closed-set argument refused a value; exit 2, nothing written |
 | `belongs to … not …` | a prune of an address another principal opened |
-| `did not open (kid=…)` | the passphrase differs from the one the record was sealed with |
+| `the body does not open with this key` | a record sealed to you was altered, or your key is not the one it names |
+| `sealed to session/…` | the record is addressed to somebody else; `msgq open` says who |
+| `no agreement key known for …` | nobody is at that address: a participant advertises its key on its presence record |
+| `the body does not open with this key` | a record sealed to you was altered, or your key is not the one that opens it |
+| `unverified` beside a message | nobody pinned that key; `msgq trust add` or `msgq trust add --self` |
 | `read-only` in `/peers me` | the session can read but its writes are refused |
 | `msgq exited with 1 and said nothing` | it is not on `PATH`. See [DEVELOPMENT.md](DEVELOPMENT.md) |

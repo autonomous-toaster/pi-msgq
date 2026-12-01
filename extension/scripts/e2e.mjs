@@ -138,11 +138,18 @@ function shutdown(child) {
 }
 
 /** A stream's records, or [] when nothing was ever published to it. */
-function readStream(address, db = DB) {
+// The harness plays every kind of client, including ones that write records with no signature, so it
+// reads them back the way such a client must. The extension under test never sets this itself.
+function readRecords(address, db = DB) {
 	const out = execFileSync(CLI, ["--db", db, "read", address, "--from-start", "--json"], {
 		encoding: "utf8",
+		env: { ...process.env, MSGQ_INSECURE: "1" },
 	}).trim();
-	return out ? out.split("\n").map((line) => JSON.parse(line)) : [];
+	if (!out) return [];
+	return out
+		.split("\n")
+		.map((line) => JSON.parse(line))
+		.map((line) => ({ ...line.record, offset: line.offset, verdict: line.verdict }));
 }
 
 /**
@@ -261,6 +268,91 @@ async function scenarioDefaultNote() {
 	);
 }
 
+/**
+ * The verdict reaches the transcript, not only the model.
+ *
+ * A person reading the session has to be able to tell a pinned sender from a stranger without
+ * opening the bus, and the renderer can only colour what it is given: the state has to travel in the
+ * message details, and the model-facing content has to say the same thing in words.
+ */
+async function scenarioVerdictRender() {
+	const { child, send } = startPi();
+	const state = await send({ id: "s", type: "get_state" });
+	const sessionId = state.data.sessionId;
+	const address = `session/${sessionId}`;
+	console.log("session:", sessionId, "policy: default (nobody is pinned)");
+
+	publish(address, "hello from a stranger");
+	await wait(2500);
+
+	const { data } = await send({ id: "e", type: "get_entries" });
+	const { custom } = split(data.entries);
+	shutdown(child);
+
+	const entry = custom[0];
+	const item = entry?.details?.items?.[0];
+	const state_ = item?.verdict?.state;
+	// Nobody honours a stranger under the default policy: the transcript is told so, and shows it dimmed.
+	if (item?.honored !== false) {
+		report("verdict-render", false, `a display-only record is not marked honoured: ${JSON.stringify(item)}`);
+		return;
+	}
+	const content = String(entry?.content ?? "");
+	const ok =
+		custom.length === 1 &&
+		state_ === "unverified" &&
+		typeof item?.verdict?.fingerprint === "string" &&
+		content.includes("verdict: unverified") &&
+		// The transcript and the model are told the same thing, from the same opinion.
+		content.includes(item.verdict.fingerprint.slice(0, 15));
+	report(
+		"verdict-render",
+		ok,
+		`custom=${custom.length} state=${state_} content=${JSON.stringify(content.split("\n")[1])}`,
+	);
+}
+
+/**
+ * A sealed body is verified as it sits on the bus, not as it reads once opened.
+ *
+ * The signature covers the stored bytes. A reader that decrypts first and then verifies is comparing
+ * a signature against plaintext it never saw, so every sealed record would read as refused — which is
+ * exactly what a session with a passphrase reported before this existed.
+ */
+async function scenarioVerdictSealed() {
+	const passphrase = "correct horse battery staple";
+	const { child, send } = startPi([], { MSGQ_PASSPHRASE: passphrase });
+	const state = await send({ id: "s", type: "get_state" });
+	const sessionId = state.data.sessionId;
+	const address = `session/${sessionId}`;
+	console.log("session:", sessionId, "policy: default, sealed bodies");
+
+	execFileSync(
+		CLI,
+		["--db", DB, "publish", address, "sealed but honest"],
+		{ encoding: "utf8", env: { ...process.env, MSGQ_PASSPHRASE: passphrase } },
+	);
+	await wait(2500);
+
+	const { data } = await send({ id: "e", type: "get_entries" });
+	const { custom } = split(data.entries);
+	shutdown(child);
+
+	const entry = custom[0];
+	const item = entry?.details?.items?.[0];
+	const ok =
+		custom.length === 1 &&
+		// Verified against the ciphertext: no anchor, so unverified — emphatically not refused.
+		item?.verdict?.state === "unverified" &&
+		// And the body the person reads is the opened one, not the ciphertext.
+		item?.body === "sealed but honest";
+	report(
+		"verdict-sealed",
+		ok,
+		`custom=${custom.length} state=${item?.verdict?.state} body=${JSON.stringify(item?.body)}`,
+	);
+}
+
 async function scenarioHonorPrompt() {
 	const { child, send, waitForEvent } = startPi(["--msgq-policy", "honor"]);
 	const state = await send({ id: "s", type: "get_state" });
@@ -277,10 +369,12 @@ async function scenarioHonorPrompt() {
 	const custom = allCustom.filter((entry) => entry.customType === "msgq");
 	shutdown(child);
 
+	// Under honour a turn-bearing prompt is acted on, so the transcript shows it purple, not dimmed.
+	const honored = custom[0]?.details?.items?.[0]?.honored;
 	report(
 		"honor-prompt",
-		custom.length === 1 && assistants.length >= 1,
-		`custom=${custom.length} assistants=${assistants.length}`,
+		custom.length === 1 && assistants.length >= 1 && honored === true,
+		`custom=${custom.length} assistants=${assistants.length} honored=${String(honored)}`,
 	);
 }
 
@@ -998,7 +1092,7 @@ async function scenarioCommandSurface() {
 	shutdown(child);
 
 	const ok =
-		JSON.stringify(commands) === JSON.stringify(["peer", "peers", "reply"]) &&
+		JSON.stringify(commands) === JSON.stringify(["msgq-trust", "peer", "peers", "reply"]) &&
 		JSON.stringify(skills) === JSON.stringify(["skill:msgq-delegate", "skill:msgq-notify"]) &&
 		described;
 	report(
@@ -1039,7 +1133,7 @@ async function scenarioCommandPickAndSend() {
 	const disposition = (await pending).data ?? {};
 	await wait(1500);
 
-	const records = readStream("session/reviewer", own);
+	const records = readRecords("session/reviewer", own);
 
 	// Abandoning the composition sends nothing either.
 	const abandoning = session.send({ id: "p2", type: "prompt", message: "/peers" });
@@ -1047,7 +1141,7 @@ async function scenarioCommandPickAndSend() {
 	const abandoned = await answerDialog(session, "editor", { cancelled: true });
 	await abandoning;
 	await wait(1200);
-	const afterAbandon = readStream("session/reviewer", own);
+	const afterAbandon = readRecords("session/reviewer", own);
 	const said = notices(session);
 	shutdown(session.child);
 
@@ -1114,14 +1208,14 @@ async function scenarioCommandPeerCompose() {
 	const composed = await answerDialog(session, "editor", { value: "composed by hand" });
 	await sending;
 	await wait(1500);
-	const afterSend = readStream("session/target", own);
+	const afterSend = readRecords("session/target", own);
 
 	// Abandoning the composition sends nothing.
 	const abandoning = session.send({ id: "p2", type: "prompt", message: "/peer session/target" });
 	const cancelled = await answerDialog(session, "editor", { cancelled: true });
 	await abandoning;
 	await wait(1200);
-	const afterCancel = readStream("session/target", own);
+	const afterCancel = readRecords("session/target", own);
 
 	shutdown(session.child);
 
@@ -1151,7 +1245,7 @@ async function scenarioCommandPeerPick() {
 	const disposition = (await pending).data ?? {};
 	await wait(1500);
 
-	const records = readStream("session/reviewer", own);
+	const records = readRecords("session/reviewer", own);
 	shutdown(session.child);
 
 	const ok =
@@ -1175,7 +1269,7 @@ async function scenarioCommandReply() {
 	// Nothing has been received yet, so there is nothing to answer.
 	const early = await runCommand(session, "/reply too early");
 	const earlySaid = notices(session);
-	const earlyRecords = readStream("cli/e2e@test", own);
+	const earlyRecords = readRecords("cli/e2e@test", own);
 
 	// Now receive one, and answer it.
 	const offset = Number(
@@ -1186,7 +1280,7 @@ async function scenarioCommandReply() {
 	await wait(2000);
 	await runCommand(session, "/reply on it");
 
-	const replies = readStream("cli/e2e@test", own);
+	const replies = readRecords("cli/e2e@test", own);
 	shutdown(session.child);
 
 	const ok =
@@ -1214,7 +1308,7 @@ async function scenarioCommandAbsentRecipient() {
 	const before = session.ui.length;
 	const disposition = await runCommand(session, "/peer session/nobody-here ping");
 	const said = notices(session, before);
-	const records = readStream("session/nobody-here", own);
+	const records = readRecords("session/nobody-here", own);
 
 	const alive = await session.send({ id: "a", type: "get_state" });
 	shutdown(session.child);
@@ -1241,7 +1335,7 @@ async function scenarioCommandMe() {
 	const self = `session/${state.data.sessionId}`;
 
 	const disposition = await runCommand(session, '/peer me "a note to myself"');
-	const records = readStream(self, own);
+	const records = readRecords(self, own);
 	const { data } = await session.send({ id: "e", type: "get_entries" });
 	const { custom, assistants } = split(data.entries);
 	shutdown(session.child);
@@ -1267,7 +1361,7 @@ async function scenarioCommandIdentity() {
 	writeFileSync(blocker, "x");
 	const badPath = resolve(blocker, "msgq.db");
 
-	const session = startPi(["--msgq-policy", "honor", "--msgq-trust", "session/parent"], {
+	const session = startPi(["--msgq-policy", "honor", "--msgq-allow", "session/parent"], {
 		MSGQ_DB: badPath,
 	});
 	const state = await session.send({ id: "s", type: "get_state" });
@@ -1296,7 +1390,7 @@ async function scenarioCommandNoDialog() {
 	const pick = oneShot("/peer", {}, own);
 	const reply = oneShot("/reply hi", {}, own);
 
-	const published = readStream("session/reviewer", own);
+	const published = readRecords("session/reviewer", own);
 	const ok =
 		listing.code === 0 &&
 		listing.err.includes("session/reviewer") &&
@@ -1537,7 +1631,7 @@ async function scenarioDispatchCommand() {
 	// A command is dispatched, not described. `/peers me` is an extension command, so it runs
 	// immediately and starts no turn: the proof that this was input rather than content.
 	const own = resolve(mkdtempSync(resolve(tmpdir(), "msgq-dispatch-")), "msgq.db");
-	const session = startPi(["--msgq-policy", "honor", "--msgq-trust", "session/parent"], {
+	const session = startPi(["--msgq-policy", "honor", "--msgq-allow", "session/parent"], {
 		MSGQ_DB: own,
 	});
 	const state = await session.send({ id: "s", type: "get_state" });
@@ -1673,7 +1767,7 @@ async function waitForRecord(db, address, matches, timeoutMs) {
 	while (Date.now() < deadline) {
 		let records = [];
 		try {
-			records = readStream(address, db);
+			records = readRecords(address, db);
 		} catch {
 			// A stream nobody has written to yet does not exist.
 		}
@@ -1713,10 +1807,10 @@ async function scenarioAskAnsweredOnce() {
 		return;
 	}
 	// Answering is what ends the wait, so the offset comes from the question itself.
-	const question = readStream(peer, own).find((record) => record.meta?.reply === true);
+	const question = readRecords(peer, own).find((record) => record.meta?.reply === true);
 	const offset = execFileSync(
 		CLI,
-		["--db", own, "read", peer, "--from-start", "--json", "--with-offset"],
+		["--db", own, "read", peer, "--from-start", "--json"],
 		{ encoding: "utf8" },
 	)
 		.trim()
@@ -1746,13 +1840,15 @@ async function scenarioAskAnsweredOnce() {
 			entry.message?.role === "toolResult" &&
 			JSON.stringify(entry.message.content ?? []).includes(answer),
 	);
-	const duplicates = all.filter(
+	const dups = all.filter(
 		(entry) => entry.type === "custom_message" && String(entry.content).includes(answer),
-	).length;
+	);
 	report(
 		"ask-answered-once",
-		inTool && duplicates === 0,
-		`inTool=${inTool} duplicates=${duplicates}`,
+		inTool && dups.length === 0,
+		`inTool=${inTool} duplicates=${dups.length} what=${JSON.stringify(
+			dups.map((entry) => String(entry.content).slice(0, 120)),
+		)}`,
 	);
 }
 
@@ -1787,7 +1883,7 @@ async function scenarioAskWakes() {
 	}
 	const offset = execFileSync(
 		CLI,
-		["--db", own, "read", peer, "--from-start", "--json", "--with-offset"],
+		["--db", own, "read", peer, "--from-start", "--json"],
 		{ encoding: "utf8" },
 	)
 		.trim()
@@ -1834,6 +1930,8 @@ else if (scenario === "note-busy") await scenarioNoteBusy();
 else if (scenario === "self-guard") await scenarioSelfGuard();
 else if (scenario === "steer-mid-run") await scenarioSteerMidRun();
 else if (scenario === "extra-topic") await scenarioExtraTopic();
+else if (scenario === "verdict-render") await scenarioVerdictRender();
+else if (scenario === "verdict-sealed") await scenarioVerdictSealed();
 else if (scenario === "presence") await scenarioPresence();
 else if (scenario === "peer-locator") await scenarioPeerLocator();
 else if (scenario === "maki-card") await scenarioMakiCard();

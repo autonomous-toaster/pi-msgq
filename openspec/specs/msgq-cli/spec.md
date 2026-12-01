@@ -49,15 +49,19 @@ T7.2 ALWAYS, the documentation SHALL name the location form of each backend.
 - **THEN** the CLI SHALL exit with a usage error
 
 ### Requirement: Address grammar and canonicalization
-An address SHALL identify both a recipient and the stream it is written to. When an address contains `/`, its prefix MUST be one of `session`, `cwd`, `group`, or `cli`; any other prefix is a usage error. An address without `/` SHALL be canonicalized to `group/<name>`. Addresses SHALL be case-sensitive with surrounding whitespace trimmed. An empty address, or a scheme-only address such as `session/`, SHALL be rejected.
+An address SHALL identify both a recipient and the stream it is written to. When an address contains `/`, its prefix MUST be one of `session`, `cli`, or `bus`; any other prefix is a usage error. An address without `/` SHALL be canonicalized to `session/<name>`. Addresses SHALL be case-sensitive with surrounding whitespace trimmed. An empty address, or a scheme-only address such as `session/`, SHALL be rejected.
 
 #### Scenario: Bare name canonicalization
-- **WHEN** a message is published to `build.done`
-- **THEN** the stream `group/build.done` is written and `topics` lists `group/build.done`
+- **WHEN** a message is published to `reviewer`
+- **THEN** the stream `session/reviewer` is written and `topics` lists `session/reviewer`
 
 #### Scenario: Unknown prefix rejected
 - **WHEN** an address such as `foo/bar` is used
 - **THEN** the CLI exits with a usage error and writes nothing
+
+#### Scenario: A removed scheme is rejected
+- **WHEN** an address such as `group/backend` or `cwd/Users-me-proj` is used
+- **THEN** the CLI exits with a usage error, naming the schemes that exist
 
 #### Scenario: Scheme-only address rejected
 - **WHEN** an address such as `session/` is used
@@ -190,7 +194,7 @@ T4.8 ALWAYS, `msgq topics` SHALL list each address with the message count and th
 T4.8 ALWAYS, `msgq topics` SHALL list a registered address with a count of zero.
 
 #### Scenario: Distinct addresses
-- **WHEN** messages exist for `group/a` and `session/b`
+- **WHEN** messages exist for `session/a` and `cli/b`
 - **THEN** the listing SHALL show both addresses exactly once
 
 #### Scenario: No messages
@@ -263,19 +267,25 @@ T2.5 ALWAYS, the bus SHALL modify no engine table on the write path.
 - **THEN** the command SHALL report the credential state
 
 ### Requirement: Output modes and exit codes
-Commands SHALL print human-readable output by default and raw stored records as JSON lines when
-`--json` is provided. The exit status SHALL be 0 on success, 1 on a runtime or database error,
-2 on a usage error, and 3 when an await finishes without a terminal acknowledgement.
+
+Commands SHALL print human-readable output by default. `--json` SHALL print one JSON object per
+line. A command that prints a stored record SHALL print the same object every other such command
+prints: the topic, the offset, the recorded time, the verdict, and the record. The exit status SHALL
+be 0 on success, 1 on a runtime or database error, 2 on a usage error, and 3 when an await finishes
+without a terminal acknowledgement.
 
 #### Scenario: JSON output
-- **WHEN** `--json` is provided to read or follow
-- **THEN** each record is emitted as one JSON object per line
+
+- **WHEN** `--json` is provided to a command that prints a stored record
+- **THEN** each record is emitted as one JSON object per line, carrying the record and its verdict
 
 #### Scenario: Usage error
+
 - **WHEN** an unknown flag is provided
 - **THEN** the CLI exits with status 2
 
 #### Scenario: Await timeout
+
 - **WHEN** an await finishes without a terminal acknowledgement
 - **THEN** the CLI exits with status 3
 
@@ -484,7 +494,7 @@ T2.7 ALWAYS, the CLI SHALL refuse a bare offset for a wait.
 
 #### Scenario: Equal offsets in different streams
 - **WHEN** two addresses each hold a record at offset 7
-- **THEN** the CLI SHALL name the two records `group/a#7` and `session/b#7`
+- **THEN** the CLI SHALL name the two records `session/a#7` and `cli/b#7`
 
 ### Requirement: Cursor collection
 
@@ -712,7 +722,6 @@ T2.1 ALWAYS, a names form SHALL print no count, no header, no offset and no JSON
 - **WHEN** a caller runs a names form
 - **THEN** the output SHALL hold no column separator and no header line
 
-
 #### Scenario: Names respect the caller's namespace
 - **WHEN** a caller runs `msgq consumers --names` on a bus that holds a cursor of another principal
 - **THEN** the output SHALL name no consumer of that principal
@@ -807,3 +816,248 @@ T2.4 IF a caller asks for two output forms together, THEN the CLI SHALL exit wit
 #### Scenario: Three forms are refused in pairs
 - **WHEN** a caller asks for the card form together with `--names` or `--json`
 - **THEN** the CLI SHALL exit with a usage error and SHALL print no listing
+
+### Requirement: A key is generated and named by a fingerprint
+
+The client SHALL create a principal's signing key on request, SHALL store it where a private key
+belongs, and SHALL report its public key and fingerprint in a form a peer can copy and compare.
+Generating a key SHALL NOT publish anything and SHALL NOT contact a bus.
+
+#### Scenario: A key is made without a bus
+
+- **WHEN** an operator generates a key with no bus configured
+- **THEN** the client SHALL write the private key, report the public key and the fingerprint, and
+  publish nothing
+
+#### Scenario: The fingerprint is the comparable form
+
+- **WHEN** an operator asks for the fingerprint of a key
+- **THEN** the client SHALL report a value short enough to read aloud and unambiguous enough to
+  distinguish two keys
+
+#### Scenario: The private key is not printed
+
+- **WHEN** any command reports a key
+- **THEN** it SHALL print no private key material
+
+### Requirement: Every record the client writes is signed
+
+The client SHALL sign every record it writes to a bus, whichever command writes it, so that no code
+path can leave an unsigned record behind by accident. A record built by a command that does not go
+through the publish path — a question, say — SHALL be signed the same way.
+
+#### Scenario: A publish is signed
+
+- **WHEN** a client publishes a record
+- **THEN** the stored record SHALL carry the session's signature
+
+#### Scenario: A question is signed
+
+- **WHEN** a client asks a peer a question
+- **THEN** the stored question SHALL carry the session's signature, exactly as a published message does
+
+#### Scenario: No command writes around the signature
+
+- **WHEN** any command writes a record to a bus
+- **THEN** that record SHALL carry a signature, and a reader SHALL have no unsigned record to interpret
+
+### Requirement: Trust is recorded by an explicit verb
+
+The client SHALL offer one verb that records a trust anchor for a principal, one that revokes it,
+one that rotates it, and one that lists what is trusted. Recording an anchor SHALL require a
+principal and a fingerprint given by the caller, SHALL NOT adopt a key seen on a bus, and SHALL NOT
+run as part of any other command.
+
+#### Scenario: A peer is pinned from a fingerprint
+
+- **WHEN** an operator records that a principal is trusted at a fingerprint
+- **THEN** the client SHALL write the anchor to the keyring of the current bus and report it
+
+#### Scenario: An unrelated command never trusts
+
+- **WHEN** a client publishes, reads, follows or lists without an explicit trust verb
+- **THEN** no anchor SHALL be written
+
+#### Scenario: This machine can be trusted without naming a principal
+- **WHEN** an operator records a trust anchor for the key this machine signs with
+- **THEN** the client SHALL resolve the principal and the fingerprint itself, report both, and SHALL
+  refuse a fingerprint naming any other key
+
+#### Scenario: Rotation states what it breaks
+
+- **WHEN** an operator rotates a principal's anchor
+- **THEN** the client SHALL report how many stored records become refused
+
+#### Scenario: Listing names the bus and both layers
+
+- **WHEN** an operator lists what is trusted
+- **THEN** the report SHALL name the bus, the durable anchors, the anchors of this invocation, and
+  any disagreement between layers
+
+### Requirement: Trust may come from the environment for one invocation
+
+The client SHALL read trust anchors from an environment variable holding one or more
+`principal:fingerprint` entries. A malformed entry SHALL be a fatal error. Two entries for one
+principal with different fingerprints SHALL be a fatal error. An anchor read from the environment
+SHALL NOT be written to any file.
+
+#### Scenario: Several peers are trusted at once
+
+- **WHEN** the variable holds more than one entry
+- **THEN** every entry SHALL apply to that invocation
+
+#### Scenario: A malformed entry stops the run
+
+- **WHEN** an entry does not hold a principal and a fingerprint
+- **THEN** the client SHALL fail with an error naming the entry and SHALL trust nothing from it
+
+#### Scenario: A contradictory entry stops the run
+
+- **WHEN** the variable names one principal twice with two different fingerprints
+- **THEN** the client SHALL fail rather than choose between them
+
+#### Scenario: The environment trust is visible afterwards
+
+- **WHEN** an operator asks the client about the bus
+- **THEN** the anchors supplied by the environment SHALL be reported as originating there
+
+### Requirement: A bus refuses unsigned records unless it is told otherwise
+
+By default a client SHALL refuse to read an unsigned record and SHALL name the setting that permits
+it. A single environment setting SHALL permit reading unsigned records for that invocation only.
+The permission SHALL be reported wherever the trust posture is reported.
+
+#### Scenario: Unsigned history is refused by default
+
+- **WHEN** a client reads a stream holding an unsigned record and nothing permits it
+- **THEN** the read SHALL fail with an error naming the offending record and the setting
+
+#### Scenario: The escape hatch is per invocation
+
+- **WHEN** the setting permits unsigned records for one invocation
+- **THEN** the next invocation SHALL be strict again
+
+#### Scenario: Leniency is reported
+
+- **WHEN** an operator asks the client about the bus while the setting is in force
+- **THEN** the report SHALL state that unsigned records are being read
+
+### Requirement: A record is printed with its position and its verdict
+
+Every command that prints a whole stored record SHALL print one shape: the topic, the offset, the
+recorded time, the verdict, and the record itself as the bus stored it. The verdict SHALL NOT be
+added to the record. A command that prints no whole record — an acknowledgement summary, a listing,
+a report — SHALL be unchanged.
+
+#### Scenario: One shape for a record
+
+- **WHEN** a whole record is printed by a read, a follow or an ask
+- **THEN** the output SHALL carry the topic, the offset, the recorded time, the verdict and the record
+
+#### Scenario: The record stays the record
+
+- **WHEN** a verdict accompanies a record
+- **THEN** the record SHALL be exactly the bytes the bus stored, with no field added
+
+#### Scenario: Text names the verdict too
+
+- **WHEN** a record is printed in the human-readable form
+- **THEN** the verdict SHALL be visible on the line
+
+### Requirement: The verdict is the same on every path
+
+The verdict a reader reaches SHALL come from one implementation, whether it is computed during a
+read or asked for separately. A client other than the command-line one SHALL be able to obtain the
+verdict for a record it read by itself.
+
+#### Scenario: A separate client asks
+
+- **WHEN** a client hands one or more records to the verification surface
+- **THEN** it SHALL receive one verdict per record, in the order the records were given
+
+#### Scenario: The two paths agree
+
+- **WHEN** the same record is read by the command-line client and handed to the verification surface
+- **THEN** both SHALL report the same verdict
+
+#### Scenario: A malformed record is not a crash
+
+- **WHEN** a record that is not a JSON object is handed to the verification surface
+- **THEN** it SHALL report that record as unverified with the reason, and SHALL continue with the rest
+
+### Requirement: The trust posture is reportable
+
+The client's description of the bus SHALL report the trust posture: whether unsigned records are
+refused, which trust layers are in force, and the identity of the bus the anchors belong to. A read
+SHALL report how many of the records it showed came from senders the reader holds no anchor for.
+
+#### Scenario: The posture is named
+
+- **WHEN** an operator asks about the bus
+- **THEN** the report SHALL name the trust posture and the layers in force
+
+#### Scenario: The bus is identified
+
+- **WHEN** an operator asks about the bus
+- **THEN** the report SHALL name the bus its anchors apply to
+
+#### Scenario: Unverified senders are counted where the records are seen
+
+- **WHEN** a read shows records from senders with no anchor
+- **THEN** that read SHALL say how many of them there were
+
+### Requirement: Opening is one verb
+
+The client SHALL open sealed records on request, reading records from standard input and reporting one
+outcome per record: the opened record, the recipient it is sealed to, or the algorithm it cannot
+honour. A client other than the command-line one SHALL obtain opened records from this verb rather than
+implement the encoding again.
+
+#### Scenario: A record opens
+- **WHEN** a client hands over a record sealed to it
+- **THEN** it SHALL receive the record with its body opened
+
+#### Scenario: Somebody else's record
+- **WHEN** a client hands over a record sealed to another recipient
+- **THEN** it SHALL be told who it is sealed to, and the command SHALL succeed
+
+#### Scenario: A tampered body
+- **WHEN** a client hands over a record sealed to it whose body was altered
+- **THEN** it SHALL be told the body does not open, naming the key
+
+#### Scenario: One implementation
+- **WHEN** another client needs to open records
+- **THEN** it SHALL ask this verb, so that one implementation decides what an encoding is
+
+### Requirement: A replaced key is archived
+
+IF a key is replaced, THEN the client SHALL keep the key it replaces, SHALL report where it was kept,
+and SHALL NOT delete it while records sealed under it remain readable.
+
+#### Scenario: Rotation keeps the old key
+- **WHEN** an operator replaces this machine's key
+- **THEN** the client SHALL archive the replaced key and name the file
+
+#### Scenario: The archive is local
+- **WHEN** a key is archived
+- **THEN** nothing about it SHALL be published to a bus
+
+### Requirement: A publish seals to one party, always
+
+A publish to an address that names one party SHALL seal the body to that party and to the sender. A publish to a party whose agreement key is unknown SHALL fail rather than store the body unsealed, and there SHALL be no way to ask for plaintext. The bus roster address SHALL be the one exception.
+
+#### Scenario: A session address is sealed
+- **WHEN** a client publishes to a `session/` or `cli/` address and holds the recipient's agreement key
+- **THEN** the body SHALL be sealed to that recipient and to the sender
+
+#### Scenario: An unknown recipient stops the publish
+- **WHEN** a client publishes to a party whose key it does not hold
+- **THEN** the publish SHALL fail, naming the address, and nothing SHALL be stored
+
+#### Scenario: The roster is the exception
+- **WHEN** a client publishes a presence record to the `bus` roster address
+- **THEN** the body SHALL NOT be sealed, because every participant reads it
+
+#### Scenario: No plaintext escape
+- **WHEN** a caller looks for a way to store a body unsealed for a party
+- **THEN** there SHALL be none, and the flag that used to exist SHALL be a usage error

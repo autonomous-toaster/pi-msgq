@@ -52,6 +52,7 @@ a record. Adding a type is an additive change and keeps `v`.
 | `trace` | a string | a correlation identifier, so records belonging to one piece of work can be listed together |
 | `reply` | `true` | the sender wants an answer; a reader can detect the request without reading the body |
 | `enc` | an object with at least `alg` and `kid` | the record's body is encoded; see *Readable and opaque* below |
+| `sig` | an object with `alg`, `key` and `sig` | the record's sender signed it; see *Signatures* below |
 
 `meta.trace` is how a delegation tree is reconstructed: a client stamps an identifier on the request
 and every participant stamps the same identifier on what it sends in that work. A client that ignores
@@ -74,6 +75,28 @@ A record whose body is encoded declares it in `meta.enc`, carrying at least an a
 key identifier. A client that does not recognize the declaration preserves and ignores it; a reader
 that cannot honour it takes the record as having an opaque body. This document does not define any
 encoding — the reservation exists so that adding one is an additive change.
+
+### Signatures
+
+A record MAY carry `meta.sig`, an object naming the algorithm (`alg`), the public key (`key`, base64,
+no padding) and the signature (`sig`, base64, no padding). The only algorithm this version defines is
+`ed25519`.
+
+A signature covers a domain tag and a length-prefixed encoding of:
+
+```
+  "msgq.sig.v1" | canonical(from) | canonical(to) | type | sha256(body as stored)
+```
+
+Length prefixes are big-endian `u32`. `from` and `to` are canonicalized first, so two spellings of one
+address sign the same bytes. The body is signed as stored, which means the *seal*, when there is one,
+runs before the signature.
+
+What a signature proves is narrow and worth stating: whoever holds the private key for `key` signed
+this sender, this address and this body. It does not say that the key belongs to anybody in
+particular — that is a fact about who you exchanged fingerprints with, and it lives outside the bus.
+A reader's verdict (`trusted`, `unverified`, `refused`) is its own opinion, never something the bus
+asserts.
 ## Events
 
 An `event` record carries an object in `event`. Two kinds are conventions:
@@ -100,12 +123,12 @@ acknowledgement is progress about another record rather than a message to reply 
 Presence is a normal record published to the presence address:
 
 ```json
-{"v":1,"type":"event","from":"session/planner","to":"group/presence",
+{"v":1,"type":"event","from":"session/planner","to":"bus/presence",
  "event":{"kind":"presence","state":"idle","ttl":30,"participant":"01a187d8","alias":"planner",
           "card":{"project":"github.com/org/repo","branch":"main","worktree":"repo","path":"src"}}}
 ```
 
-- The presence address is `group/presence` on an unscoped bus, and `group/<scope>/presence` on a
+- The presence address is `bus/presence` on an unscoped bus, and `session/<scope>/presence` on a
   bus with scopes. Every participant publishes there and the roster reads it; no session subscribes
   to it, and a roster lists only its own scope.
 - A participant is live while its most recent presence record is younger than the `ttl` it declares, as
@@ -137,12 +160,11 @@ An address names a stream and a recipient at once.
 
 | scheme | for | who writes it |
 |---|---|---|
-| `session/<name>` | a live pi session, by alias or session id | the extension |
-| `group/<name>` | a topic any number of participants may read | anyone |
-| `cwd/<encoded-path>` | every session working in one directory | any launcher |
+| `session/<id>` | one live pi session, by alias or session id | the extension |
 | `cli/<who>` | a process that is not a session: a script, a watcher, a CI job | anyone |
+| `bus/presence` | the roster: who is on the bus, and the agreement key to seal to them | any participant |
 
-A bare name is shorthand for `group/<name>`. These four schemes are conventions about meaning; the
+A bare name is shorthand for `session/<name>`. These three schemes are conventions about meaning; the
 wire only requires the `publisher` to agree with the `to` field. A record's **id** is
 `<address>#<offset>` and is derived, never stored.
 

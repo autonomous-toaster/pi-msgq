@@ -19,10 +19,19 @@ import { Type } from "@earendil-works/pi-ai";
 
 import {
 	HonkerBus,
+	type AttachmentChange,
+	type AttachmentState,
 	type Bus,
 	type BusEvent,
+	retryDelay,
 	type Subscription,
 } from "./src/consumer.ts";
+import {
+	attachNotice,
+	DISABLED_STATUS,
+	presenceReachable,
+	statusFor,
+} from "./src/attach.ts";
 import { PgBus } from "./src/pg-bus.ts";
 import {
 	ConfigError,
@@ -32,7 +41,7 @@ import {
 	parsePolicy,
 	parsePresence,
 	parseTopics,
-	parseTrustList,
+	parseAllowList,
 	parseTtlSeconds,
 	type CardPathMode,
 	type ContextMode,
@@ -64,6 +73,18 @@ import {
 	wantsReply,
 } from "./src/delivery.ts";
 import { type CommandDeps, registerCommands } from "./src/commands.ts";
+import { openWithClient, type OpenOutcome } from "./src/open.ts";
+import { clientPublisher, clientPublishRunner, type Publisher } from "./src/publish.ts";
+import {
+	clientRunner,
+	emptySessionTrust,
+	formatTrustReport,
+	parseTrustRequest,
+	sessionEnv,
+	type SessionTrust,
+	verdictLine,
+	verifyRecord,
+} from "./src/trust.ts";
 import {
 	type Card,
 	type CardOverrides,
@@ -80,8 +101,7 @@ import { formatIdentity, type IdentityFacts } from "./src/commands-text.ts";
 import { runPlanned } from "./src/run.ts";
 import { Presence, PRESENCE_TTL_S } from "./src/presence.ts";
 import type { PresenceState } from "./src/presence-text.ts";
-import { decodeRecord, openRecord, type MsgqRecord, recordBody } from "./src/record.ts";
-import { describeKey, loadKey, type SealingKey } from "./src/seal.ts";
+import { decodeRecord, type MsgqRecord, recordBody } from "./src/record.ts";
 import {
 	askWaitSeconds,
 	interpretAsk,
@@ -113,7 +133,7 @@ export default function (pi: ExtensionAPI) {
 		description: "Register session presence: 'on' (default) or 'off'",
 		type: "string",
 	});
-	pi.registerFlag("msgq-trust", {
+	pi.registerFlag("msgq-allow", {
 		description: "Comma-separated senders allowed to start a turn under 'honor'",
 		type: "string",
 	});
@@ -131,6 +151,8 @@ export default function (pi: ExtensionAPI) {
 	let bus: Bus | null = null;
 	let subscriptions: Subscription[] = [];
 	let coalescer = new Coalescer();
+	// What this conversation believes, as opposed to what the keyring on disk believes.
+	let sessionTrust: SessionTrust = emptySessionTrust();
 	let context: ExtensionContext | undefined;
 	let presence: Presence | undefined;
 	let renewTimer: ReturnType<typeof setInterval> | undefined;
@@ -142,7 +164,6 @@ export default function (pi: ExtensionAPI) {
 /** Half of the default one-hour lease, in milliseconds. */
 	const HALF_LEASE_MS = 30 * 60 * 1000;
 	let leaseTimer: ReturnType<typeof setInterval> | undefined;
-	let sealingKey: SealingKey | undefined;
 
 	/** Renew once now, then at half the lease, so the deadline never passes unnoticed. */
 	function renewLease(shared: PgBus): void {
@@ -159,10 +180,32 @@ export default function (pi: ExtensionAPI) {
 	}
 	let addresses: string[] = [];
 	let skipped = 0;
+	/**
+	 * What each subscribed address is doing.
+	 *
+	 * Kept here rather than read off the subscription so a rebuilt set starts from `attaching`: the
+	 * status slot and the presence clock both answer questions about the whole session, not about one
+	 * pump.
+	 */
+	let attachment = new Map<string, AttachmentState>();
+	/** Presence records a session cannot hear the answer to, so they are not renewed. */
+	let presenceSuspended = false;
+	/** Notices waiting for a run to settle before they can be written into the transcript. */
+	let pendingNotices: Array<{ content: string; address: string }> = [];
+	/** Attempts made to open an engine that would not open, and the timer for the next one. */
+	let connectFailures = 0;
+	let connectTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Senders allowed to start a turn under the honour policy. Empty means no allowlist. */
-	let trusted: string[] = [];
+	let allowed: string[] = [];
 	/** Whether presence is configured on, as opposed to actually held. */
 	let presenceConfigured = false;
+	/**
+	 * The lifetime one presence record is published with.
+	 *
+	 * Session state rather than a local, because presence can be started twice: at session start, and
+	 * again if the engine only opens later.
+	 */
+	let presenceTtl = PRESENCE_TTL_S;
 	/** Whether the session currently holds its presence lease. */
 	let presenceHeld = false;
 	/** Whether locator context is derived, and how much path it carries. */
@@ -200,6 +243,16 @@ export default function (pi: ExtensionAPI) {
 	 */
 	let answeredPeers: string[] = [];
 	/**
+	 * The peer a waiting ask is holding this turn open for.
+	 *
+	 * Its answer is coming back through the tool result, so the copy on the stream is not news. This
+	 * has to be known *before* the ask returns, because the delivery loop runs while it waits — the
+	 * ordering that made this work before was luck, not design.
+	 */
+	let awaitingAnswerFrom: string | undefined;
+	/** Correspondents whose records are sealed to somebody else, so the notice is said once. */
+	const saidSealedTo = new Set<string>();
+	/**
 	 * The question this session was asked and may still owe an answer to.
 	 *
 	 * One slot on purpose: the delivery path remembers as little as it can, so a session asked two
@@ -232,6 +285,101 @@ export default function (pi: ExtensionAPI) {
 
 	function setStatus(text: string | undefined): void {
 		if (context?.hasUI) context.ui.setStatus(STATUS_KEY, text);
+	}
+
+	function attachmentStates(): AttachmentState[] {
+		return addresses.map((address) => attachment.get(address) ?? "attaching");
+	}
+
+	/** Put the whole session's state in the status slot: attached, attaching, detaching, disabled. */
+	function refreshStatus(): void {
+		// With no engine at all the session is detached from everything it means to follow, and the
+		// slot says that rather than reporting a subscription count nobody is honouring.
+		setStatus(
+			bus ? statusFor(attachmentStates()) : identity ? statusFor(["retrying"]) : undefined,
+		);
+	}
+
+	/**
+	 * Write one line into the transcript.
+	 *
+	 * Not a turn trigger: a bus that broke is not a reason to start a run, and a run started by a
+	 * failure notice would deliver nothing. A run in progress cannot take an entry without it landing
+	 * mid-thought, so it waits for the settle hook — the same place a buffered message is flushed.
+	 */
+	function announce(content: string, address: string): void {
+		if (context && !context.isIdle()) {
+			pendingNotices.push({ content, address });
+			return;
+		}
+		writeNotice(content, address);
+	}
+
+	function writeNotice(content: string, address: string): void {
+		try {
+			pi.sendMessage(
+				{
+					customType: MESSAGE_TYPE,
+					content,
+					display: true,
+					details: {
+						items: [{ from: "msgq", address, type: "event", body: content, honored: false }],
+					} satisfies MsgqDetails,
+				},
+				{ triggerTurn: false },
+			);
+		} catch (error) {
+			report(`msgq could not write an attachment notice: ${String(error)}`, "warning");
+		}
+	}
+
+	/**
+	 * Stop renewing presence while nothing can be read.
+	 *
+	 * The record is not retracted: a retraction is a write, and the bus is the thing that is broken. The
+	 * lease expires on its own, which is the same outcome after one TTL and costs nothing now.
+	 */
+	function suspendPresence(): void {
+		if (!presence || presenceSuspended) return;
+		presenceSuspended = true;
+		presenceHeld = false;
+	}
+
+	/** Publish presence again once something can be read, and say whether it landed. */
+	function resumePresence(): void {
+		if (!presence || !presenceSuspended) return;
+		presenceSuspended = false;
+		void presence.start().then((held) => {
+			presenceHeld = held;
+			if (!held) report(`msgq presence is not registered (resumed): ${presenceWhy()}`, "warning");
+		});
+	}
+
+	/**
+	 * React to one subscription's state change.
+	 *
+	 * Edges are what a reader needs: the first retry after an attach is the detachment, the ninetieth
+	 * is the same detachment. The threshold notice behind `repeat` goes to the toast, because the
+	 * transcript already says the bus is gone.
+	 */
+	function onAttachState(address: string, change: AttachmentChange): void {
+		const previous = attachment.get(address) ?? "attaching";
+		attachment.set(address, change.state);
+		refreshStatus();
+
+		// Presence follows the whole set, not this address: one address that reads is still a reachable
+		// session, and the set can become reachable by an address other than the one that changed.
+		if (presenceReachable(attachmentStates())) resumePresence();
+		else suspendPresence();
+
+		const notice = attachNotice(change, address, previous);
+		if (notice) announce(notice.content, address);
+		if (change.repeat) {
+			report(
+				`msgq is still detached from ${address} after ${change.failures} attempts: ${change.reason ?? "no reason given"}`,
+				"warning",
+			);
+		}
 	}
 
 	/** Why a presence write did not land, in words: the bus error, or the usual cause. */
@@ -324,7 +472,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** Move presence to a new state, reporting a lost lease without failing. */
 	function setPresenceState(state: PresenceState): void {
-		if (!presence) return;
+		if (!presence || presenceSuspended) return;
 		void presence.setState(state).then((held) => {
 			presenceHeld = held;
 			if (!held) {
@@ -344,10 +492,9 @@ export default function (pi: ExtensionAPI) {
 		delivery?: AckDelivery;
 		outcome?: AckOutcome;
 	}): void {
-		const open = bus;
-		if (!open) return;
+		if (!bus) return;
 		publishSafely(
-			() => open.publish(options.to, buildAck({ from: self, ...options })),
+			() => signedPublish.publish(options.to, buildAck({ from: self, ...options })),
 			(error) => report(`msgq could not publish an acknowledgement: ${String(error)}`, "warning"),
 		);
 	}
@@ -358,17 +505,40 @@ export default function (pi: ExtensionAPI) {
 		inFlight.push({ offset, to: record.from, phases });
 	}
 
+	/**
+	 * Release every subscription, keeping the bus, the presence clock, and the timers.
+	 *
+	 * This is what a rebuild does. It is deliberately not `teardown()`: a subscription that has to be
+	 * replaced is not a session that has to stop consuming, and conflating the two is what made a
+	 * failed read look like a shutdown.
+	 */
+	function releaseSubscriptions(): void {
+		for (const subscription of subscriptions) subscription.close();
+		subscriptions = [];
+		attachment = new Map();
+	}
+
 	/** Release every resource. Idempotent across reload and shutdown. */
 	function teardown(): void {
 		if (renewTimer !== undefined) {
 			clearInterval(renewTimer);
 			renewTimer = undefined;
 		}
+		if (leaseTimer !== undefined) {
+			clearInterval(leaseTimer);
+			leaseTimer = undefined;
+		}
+		if (connectTimer !== undefined) {
+			clearTimeout(connectTimer);
+			connectTimer = undefined;
+		}
+		connectFailures = 0;
 		// A retraction is a write: it is started here and settles on its own, because teardown is
 		// not a place to wait for the network.
 		void presence?.stop();
 		presence = undefined;
 		presenceHeld = false;
+		presenceSuspended = false;
 		derivedCard = {};
 		cardOverrides = {};
 		currentCard = undefined;
@@ -383,8 +553,8 @@ export default function (pi: ExtensionAPI) {
 		lastStopReason = undefined;
 		lastInbound = undefined;
 		owed = undefined;
-		for (const subscription of subscriptions) subscription.close();
-		subscriptions = [];
+		releaseSubscriptions();
+		pendingNotices = [];
 		coalescer = new Coalescer();
 		// Before the handle goes: this session's readers are closed, so the log can be folded
 		// back and emptied instead of sitting at its high-water mark for whoever is left.
@@ -398,8 +568,13 @@ export default function (pi: ExtensionAPI) {
 	/** Disable the extension after a fatal condition, reporting where possible. */
 	function disable(reason: string): void {
 		report(`msgq disabled: ${reason}`, "error");
+		// A disabled extension is still told to the model, not only to the UI: it is the one state in
+		// which every later message will be missed for certain. Written directly, because a notice
+		// queued for the end of a run would be cleared by the teardown below.
+		if (context) writeNotice(`[msgq] disabled: ${reason}`, self || "bus");
+		// Before the teardown: that is what releases the context the status slot is set through.
+		setStatus(DISABLED_STATUS);
 		teardown();
-		setStatus("msgq: disabled");
 	}
 
 	/**
@@ -412,8 +587,20 @@ export default function (pi: ExtensionAPI) {
 		if (owed && offset !== undefined && owed.offset === offset) owed.answered = true;
 	}
 
-	function itemOf(record: MsgqRecord, address: string): MsgqItem {
-		return { from: record.from, address, type: record.type, body: recordBody(record) };
+	function itemOf(
+		record: MsgqRecord,
+		address: string,
+		verdict?: MsgqItem["verdict"],
+		honored?: boolean,
+	): MsgqItem {
+		return {
+			from: record.from,
+			address,
+			type: record.type,
+			body: recordBody(record),
+			verdict,
+			honored,
+		};
 	}
 
 	/**
@@ -450,7 +637,16 @@ export default function (pi: ExtensionAPI) {
 		subscription: Subscription,
 		busy: boolean,
 	): void {
-		const body = recordBody(record);
+		// A command is opened like anything else before it is handed to the session: dispatching a
+		// sealed body would type ciphertext into the transcript and run it as a prompt.
+		const opened = openThroughClient(record);
+		if (opened.kind !== "opened") {
+			const why = opened.kind === "elsewhere" ? `sealed to ${opened.sealedTo.join(", ")}` : opened.reason;
+			report(`msgq cannot read a command from ${record.from}: ${why}`, "error");
+			subscription.save(offset);
+			return;
+		}
+		const body = recordBody(opened.record as MsgqRecord);
 		const phases = isAckRecord(record) ? undefined : parseAckRequest(record.meta);
 		if (phases) {
 			publishAck({ to: record.from, replyTo: offset, phase: "received", delivery: "turn" });
@@ -463,7 +659,10 @@ export default function (pi: ExtensionAPI) {
 					customType: MESSAGE_TYPE,
 					content: formatCommandNote(record, address, referenceFor(record)),
 					display: true,
-					details: { items: [itemOf(record, address)] } satisfies MsgqDetails,
+					details: {
+						// A command is dispatched, so it is acted on by definition.
+						items: [itemOf(record, address, verdictOf(record), true)],
+					} satisfies MsgqDetails,
 				},
 				{ triggerTurn: false },
 			);
@@ -490,20 +689,40 @@ export default function (pi: ExtensionAPI) {
 		offset: number,
 		subscription: Subscription,
 	): void {
+		// The bytes the signature covers are the bytes on the bus, so the verdict is reached before the
+		// body is opened. Verifying afterwards would compare a signature against plaintext it never
+		// saw, and every sealed record would read as refused.
+		const stored = record;
+
 		// An unreadable body is an error, not content. Opening happens before `type` is consulted, so
 		// no policy can turn an unopened body into a turn and nothing claims it was received.
-		const opened = openRecord(record, sealingKey);
-		if (!opened.ok) {
+		const opened = openThroughClient(record);
+		if (opened.kind === "elsewhere") {
+			// Sealed for somebody else: a fact about the record, and not this session's to read. Said
+			// once per correspondent rather than per record — a busy bus would otherwise fill the
+			// transcript with the same line.
+			const key = `${record.from}|${opened.sealedTo.join(",")}`;
+			if (!saidSealedTo.has(key)) {
+				saidSealedTo.add(key);
+				report(
+					`msgq: records from ${record.from} are sealed to ${opened.sealedTo.join(", ")}; this session is not one of them`,
+					"info",
+				);
+			}
+			subscription.save(offset);
+			return;
+		}
+		if (opened.kind === "cannot") {
 			report(`msgq cannot read a record from ${record.from}: ${opened.reason}`, "error");
 			subscription.save(offset);
 			return;
 		}
-		record = opened.record;
+		record = opened.record as MsgqRecord;
 
 		// An acknowledgement is never itself acknowledged.
 		const phases = isAckRecord(record) ? undefined : parseAckRequest(record.meta);
 		const busy = context ? !context.isIdle() : false;
-		const plan = planDelivery(record, policy, self, busy, trusted);
+		const plan = planDelivery(record, policy, self, busy, allowed);
 		const reference = referenceFor(record);
 
 		// The peer being waited on is asking something. Answering needs the turn the wait is
@@ -515,10 +734,21 @@ export default function (pi: ExtensionAPI) {
 			waiting.controller.abort();
 		}
 
+		// An answer this session is still waiting for, inside the tool that is waiting for it: the
+		// record is not news, it is the result of a call that has not returned yet.
+		if (
+			awaitingAnswerFrom === record.from &&
+			typeof record.reply_to === "number"
+		) {
+			report(`msgq: the answer from ${record.from} is being returned to the wait that asked for it`);
+			subscription.save(offset);
+			return;
+		}
+
 		// A wait already returned this answer inside the tool result. The record it was carried
 		// in is still on the stream, and delivering it again is the whole answer twice.
 		if (answersConsumedAsk(record, self, answeredPeers, reference)) {
-			report(`msgq: the answer from ${record.from} was already returned by the ask that waited for it`);
+			// Nothing to say: this is the record of an answer the waiting tool already returned.
 			subscription.save(offset);
 			return;
 		}
@@ -532,7 +762,14 @@ export default function (pi: ExtensionAPI) {
 
 		if (plan === "buffer") {
 			// Responsibility is not taken yet: a crash here must redeliver.
-			coalescer.add(record, address, offset, () => subscription.save(offset), reference);
+			coalescer.add(
+				record,
+				address,
+				offset,
+				() => subscription.save(offset),
+				reference,
+				verdictOf(stored),
+			);
 			return;
 		}
 
@@ -555,13 +792,19 @@ export default function (pi: ExtensionAPI) {
 			if (turn) trackInFlight(record, offset, phases);
 		}
 
+		const verdict = verdictOf(stored);
+
 		try {
 			pi.sendMessage(
 				{
 					customType: MESSAGE_TYPE,
-					content: formatMessage(record, address, reference),
+					// The model reads a plain line; the transcript colours it, which is why the verdict
+					// travels in the details as well as in the content.
+					content: formatMessage(record, address, reference, verdictLine(verdict)),
 					display: true,
-					details: { items: [itemOf(record, address)] } satisfies MsgqDetails,
+					details: {
+						items: [itemOf(record, address, verdict, plan !== "display")],
+					} satisfies MsgqDetails,
 				},
 				{ triggerTurn: turn },
 			);
@@ -581,15 +824,18 @@ export default function (pi: ExtensionAPI) {
 	function resubscribe(): void {
 		const open = bus;
 		if (!open || !identity) return;
-		for (const subscription of subscriptions) subscription.close();
+		releaseSubscriptions();
 		const targets = subscriptionAddresses(identity, extraTopics);
 		addresses = targets;
+		for (const address of targets) attachment.set(address, "attaching");
 		subscriptions = targets.map((address) => {
 			const subscription = open.subscribe(
 				address,
 				consumer,
 				(event) => onEvent(address, event, subscription),
-				(error) => disable(`bus subscription failed on ${address}: ${String(error)}`),
+				// A failure here is a detachment, not a shutdown: the pump has already decided to
+				// retry from the offset it kept, and all this does is tell the session.
+				(change) => onAttachState(address, change),
 				(dropped) =>
 					report(
 						`msgq is ${dropped} record(s) behind the retention window on ${address}; ` +
@@ -599,6 +845,7 @@ export default function (pi: ExtensionAPI) {
 			);
 			return subscription;
 		});
+		refreshStatus();
 	}
 
 	function onEvent(address: string, event: BusEvent, subscription: Subscription): void {
@@ -619,6 +866,56 @@ export default function (pi: ExtensionAPI) {
 	// The agent-facing surface: one tool that delegates, so the wire lives in the CLI.
 	const msgqBin = process.env.MSGQ_BIN?.trim() || "msgq";
 
+	/**
+	 * How this session writes its own records.
+	 *
+	 * Presence and acknowledgements are records like any other, so they leave through the client and
+	 * carry its signature. A bus where the client's own progress was unsigned would need a reader
+	 * rule saying so, and a rule like that is a hole the moment somebody writes a record that looks
+	 * like progress.
+	 */
+	const signedPublish: Publisher = clientPublisher(
+		clientPublishRunner(msgqBin, { db: busPath }),
+	);
+
+	/**
+	 * How this session reads a sealed body.
+	 *
+	 * Through the client, for the same reason a verdict is: one implementation of the encoding, and the
+	 * extension keeps no copy of it. A plaintext record costs nothing.
+	 */
+	function openThroughClient(record: MsgqRecord): OpenOutcome {
+		return openWithClient(
+			(candidate) =>
+				clientRunner(msgqBin)(
+					["--db", busPath, "open", "--json"],
+					`${JSON.stringify(candidate)}\n`,
+					{},
+				),
+			record,
+		);
+	}
+
+	/** The client, asked what one record is worth. */
+	const trustRunner = clientRunner(msgqBin);
+
+	/**
+	 * The verdict line a delivered record carries, and the tally of who has not been pinned.
+	 *
+	 * The answer comes from the client, never from this module: a second implementation of the
+	 * signature would be a second answer to the same question.
+	 */
+	function verdictOf(record: unknown): Verdict {
+		const verdict = verifyRecord(trustRunner, record, sessionTrust);
+		if (verdict.state === "unverified") sessionTrust.unverified += 1;
+		return verdict;
+	}
+
+	/** Run a trust verb through the client, with this session's layer in its environment. */
+	function runTrust(args: string[]): string {
+		return clientRunner(msgqBin)(args, undefined, sessionEnv(sessionTrust));
+	}
+
 	function toolText(content: string, details?: unknown) {
 		return { content: [{ type: "text" as const, text: content }], details };
 	}
@@ -636,10 +933,9 @@ export default function (pi: ExtensionAPI) {
 			addresses,
 			policy,
 			presence: presenceConfigured ? (presenceHeld ? "registered" : "lost") : "off",
-			trusted,
+			allowed,
 			card: currentCard,
 			write: writeState(),
-			encryption: describeKey(sealingKey),
 		};
 	}
 
@@ -775,6 +1071,7 @@ export default function (pi: ExtensionAPI) {
 			const seconds = waiting ? askWaitSeconds(params.timeoutSeconds) : 0;
 			const timeoutMs = waiting ? seconds * 1000 + 30_000 : undefined;
 			if (entry) waitedOn.set(to, entry);
+			if (waiting) awaitingAnswerFrom = to;
 			let report: { ok: boolean; text: string };
 			try {
 				report = await runPlanned(pi, plan, {
@@ -784,6 +1081,7 @@ export default function (pi: ExtensionAPI) {
 				});
 			} finally {
 				if (entry) waitedOn.delete(to);
+				awaitingAnswerFrom = undefined;
 			}
 			if (entry?.abandoned) {
 				// Its question is buffered behind this turn and arrives as soon as the turn ends.
@@ -826,8 +1124,115 @@ export default function (pi: ExtensionAPI) {
 		msgqBin: () => msgqBin,
 		lastInbound: () => lastInbound,
 		answered: noteAnswered,
+		trust: () => ({ session: sessionTrust, run: runTrust }),
 	};
 	registerCommands(pi, commandDeps);
+
+	/**
+	 * Open the engine. Reports and returns false when it will not open.
+	 *
+	 * A failure here is the same fact as a failed read — this session cannot be reached — so it is
+	 * reported the same way and retried, never treated as the end of the extension.
+	 */
+	async function openBus(): Promise<boolean> {
+		if (!identity) return false;
+		const targets = subscriptionAddresses(identity, extraTopics);
+		try {
+			if (busPath.includes("://")) {
+				const shared = await PgBus.open(busPath, targets);
+				bus = shared;
+				// A session may stay silent far longer than its lease. Renewing at start and again at
+				// half the lease keeps a resumed session usable without minting a second credential.
+				renewLease(shared);
+			} else {
+				bus = new HonkerBus(busPath);
+			}
+			connectFailures = 0;
+			resubscribe();
+			return true;
+		} catch (error) {
+			bus = null;
+			connectFailures += 1;
+			const reason = `cannot open ${busPath}: ${String(error)}`;
+			report(`msgq ${reason}`, "error");
+			announce(
+				`[msgq] ${reason}. Retrying; the session keeps running, and anything published ` +
+					"to it meanwhile stays on the bus.",
+				self || "bus",
+			);
+			refreshStatus();
+			return false;
+		}
+	}
+
+	/** Try again after the backoff. One timer, so a bus that is down costs one wakeup at a time. */
+	function scheduleConnect(): void {
+		if (connectTimer) return;
+		connectTimer = setTimeout(() => {
+			connectTimer = undefined;
+			void reconnect();
+		}, retryDelay(connectFailures));
+		connectTimer.unref?.();
+	}
+
+	async function reconnect(): Promise<void> {
+		if (bus || !identity) return;
+		if (!(await openBus())) {
+			scheduleConnect();
+			return;
+		}
+		await startPresence();
+		report(`msgq: connected to ${busPath}`);
+	}
+
+	/**
+	 * Register presence, once. Called at start and again if the engine only opened later.
+	 */
+	async function startPresence(): Promise<void> {
+		const ctx = context;
+		if (!presenceConfigured || !bus || presence || !identity || !ctx) return;
+		currentCard = await deriveCard(currentCwd);
+		// Presence goes out through the client too, so the bus holds no unsigned record this session
+		// wrote: a forged presence is refused like any other forgery.
+		presence = new Presence(signedPublish, {
+			address: self,
+			participant: identity.sessionId,
+			alias: identity.alias,
+			state: ctx.isIdle() ? "idle" : "busy",
+			ttlS: presenceTtl,
+			card: currentCard,
+			scope: process.env.MSGQ_SCOPE?.trim() || undefined,
+		});
+		presenceHeld = await presence.start();
+		if (!presenceHeld) {
+			report(`msgq presence is not registered (${presenceWhy()})`, "warning");
+		}
+		void reportPresenceCollision();
+		const renewMs = Math.max(1, Math.floor(presenceTtl / 3)) * 1000;
+		let renewCount = 0;
+		renewTimer = setInterval(() => {
+			if (!presence) return;
+			renewCount += 1;
+			if (contextMode === "auto" && renewCount % 6 === 0) void refreshCard(currentCwd);
+			// A session that cannot read is not reachable, so its lease is left to expire rather
+			// than renewed on behalf of a mailbox nobody is watching.
+			if (presenceSuspended) return;
+			const held = presenceHeld;
+			// A presence write is best-effort and cannot throw: a full disk or a closed
+			// handle must not take the session down with it.
+			void presence.renew().then((nowHeld) => {
+				presenceHeld = nowHeld;
+				// Only the change is news. Reporting every failure would repeat the same line
+				// each TTL, and a bus that came back would go unmentioned.
+				if (held && !nowHeld) {
+					report(`msgq presence was lost: ${presenceWhy()}`, "warning");
+				} else if (!held && nowHeld) {
+					report("msgq presence is registered", "info");
+				}
+			});
+		}, renewMs);
+		renewTimer.unref?.();
+	}
 
 	pi.on("session_start", async (_event, ctx) => {
 		teardown();
@@ -836,12 +1241,11 @@ export default function (pi: ExtensionAPI) {
 
 		// Configuration.
 		let extra: string[];
-		let presenceTtl: number;
 		try {
 			const topicsFlag = pi.getFlag("msgq-topics");
 			const policyFlag = pi.getFlag("msgq-policy");
 			const presenceFlag = pi.getFlag("msgq-presence");
-			const trustFlag = pi.getFlag("msgq-trust");
+			const allowFlag = pi.getFlag("msgq-allow");
 			const contextFlag = pi.getFlag("msgq-context");
 			const cardPathsFlag = pi.getFlag("msgq-card-paths");
 			extra = parseTopics(
@@ -857,9 +1261,9 @@ export default function (pi: ExtensionAPI) {
 					process.env.MSGQ_PRESENCE,
 			);
 			presenceTtl = parseTtlSeconds(process.env.MSGQ_PRESENCE_TTL, PRESENCE_TTL_S);
-			trusted = parseTrustList(
-				(typeof trustFlag === "string" ? trustFlag : undefined) ??
-					process.env.MSGQ_TRUST,
+			allowed = parseAllowList(
+				(typeof allowFlag === "string" ? allowFlag : undefined) ??
+					process.env.MSGQ_ALLOW,
 			);
 			contextMode = parseContext(
 				(typeof contextFlag === "string" ? contextFlag : undefined) ??
@@ -887,105 +1291,91 @@ export default function (pi: ExtensionAPI) {
 		// Keys. A broken configured source is reported and treated as absent, so reads refuse sealed
 		// bodies instead of pretending the session can open them.
 		try {
-			sealingKey = loadKey();
 		} catch (error) {
-			sealingKey = undefined;
 			report(`msgq cannot use the configured passphrase: ${String(error)}`, "warning");
 		}
 
-		// Bus. A connection string selects the shared engine; anything else is a file.
-		try {
-			if (busPath.includes("://")) {
-				bus = await PgBus.open(busPath, subscriptionAddresses(identity, extraTopics));
-				// A session may stay silent far longer than its lease. Renewing at start and again at
-				// half the lease keeps a resumed session usable without minting a second credential.
-				renewLease(bus);
-			} else {
-				bus = new HonkerBus(busPath);
-			}
-			resubscribe();
-		} catch (error) {
-			disable(`cannot open ${busPath}: ${String(error)}`);
-			return;
-		}
+		// Bus. A connection string selects the shared engine; anything else is a file. An engine that
+		// will not open is a detachment, not the end of the session: the file may appear, the server may
+		// come back, and a session nobody can reach is still a session that has work to do.
+		if (!(await openBus())) scheduleConnect();
 
 		// Presence: a scoped write exception, published as a record any client could publish. A failure
 		// here is never fatal.
-		if (presenceConfigured && bus) {
-			currentCard = await deriveCard(currentCwd);
-			presence = new Presence(bus, {
-				address: self,
-				participant: identity.sessionId,
-				alias: identity.alias,
-				state: ctx.isIdle() ? "idle" : "busy",
-				ttlS: presenceTtl,
-				card: currentCard,
-				scope: process.env.MSGQ_SCOPE?.trim() || undefined,
-			});
-			presenceHeld = await presence.start();
-			if (!presenceHeld) {
-				report(`msgq presence is not registered (${presenceWhy()})`, "warning");
-			}
-			void reportPresenceCollision();
-			const renewMs = Math.max(1, Math.floor(presenceTtl / 3)) * 1000;
-			let renewCount = 0;
-			renewTimer = setInterval(() => {
-				if (!presence) return;
-				renewCount += 1;
-				if (contextMode === "auto" && renewCount % 6 === 0) void refreshCard(currentCwd);
-				const held = presenceHeld;
-				// A presence write is best-effort and cannot throw: a full disk or a closed
-				// handle must not take the session down with it.
-				void presence.renew().then((nowHeld) => {
-					presenceHeld = nowHeld;
-					// Only the change is news. Reporting every failure would repeat the same line
-					// each TTL, and a bus that came back would go unmentioned.
-					if (held && !nowHeld) {
-						report(`msgq presence was lost: ${presenceWhy()}`, "warning");
-					} else if (!held && nowHeld) {
-						report("msgq presence is registered", "info");
-					}
-				});
-			}, renewMs);
-			renewTimer.unref?.();
-		}
+		await startPresence();
 
-		setStatus(`msgq: ${addresses.length} (${policy})`);
+		refreshStatus();
 		report(`msgq: following ${addresses.join(", ")} as ${consumer} (${policy})`);
 	});
 
 	pi.on("agent_before_settle", async (_event: AgentBeforeSettleEvent) => {
 		const entries: NonNullable<AgentBeforeSettleEventResult["entries"]> = [];
 
-		if (!coalescer.empty) {
-			const batch = coalescer.drain();
+		// A run is a boundary at which a detached address is worth another attempt: the backoff may
+		// still have seconds to run, and the session is about to stop listening for a while anyway.
+		for (const subscription of subscriptions) {
+			if (attachment.get(subscription.address) !== "attached") subscription.attachNow();
+		}
 
-			// Responsibility is taken here: the batch is about to be injected, so it can
-			// no longer be lost, and its progress is persisted.
-			for (const item of batch) {
-				item.commit();
-				const phases = isAckRecord(item.record) ? undefined : parseAckRequest(item.record.meta);
-				if (phases) {
-					publishAck({
-						to: item.record.from,
-						replyTo: item.offset,
-						phase: "received",
-						delivery: "queued",
-					});
-					trackInFlight(item.record, item.offset, phases);
-				}
-			}
-
-			const details: MsgqDetails = {
-				items: batch.map((item) => itemOf(item.record, item.address)),
-			};
+		// Notices produced during the run could not be written into it; this is where they land, before
+		// the buffered messages they may be explaining.
+		const notices = pendingNotices;
+		pendingNotices = [];
+		for (const notice of notices) {
 			entries.push({
 				type: "custom_message",
 				customType: MESSAGE_TYPE,
-				content: formatBatch(batch),
+				content: notice.content,
 				display: true,
-				details,
+				details: {
+					items: [
+						{ from: "msgq", address: notice.address, type: "event", body: notice.content, honored: false },
+					],
+				} satisfies MsgqDetails,
 			});
+		}
+
+		if (!coalescer.empty) {
+			const drained = coalescer.drain();
+
+			// An answer that a waiting ask already returned is not news a second time, whether it was
+			// delivered directly or held for the end of a run. The buffered path is the one a reply
+			// takes while the agent is busy — which is exactly when an ask is waiting.
+			const batch = drained.filter((item) => {
+				if (!answersConsumedAsk(item.record, self, answeredPeers, item.reference)) return true;
+				// Nothing to say: the waiting tool already returned this answer.
+				item.commit();
+				return false;
+			});
+			if (batch.length > 0) {
+				// Responsibility is taken here: the batch is about to be injected, so it can
+				// no longer be lost, and its progress is persisted.
+				for (const item of batch) {
+					item.commit();
+					const phases = isAckRecord(item.record) ? undefined : parseAckRequest(item.record.meta);
+					if (phases) {
+						publishAck({
+							to: item.record.from,
+							replyTo: item.offset,
+							phase: "received",
+							delivery: "queued",
+						});
+						trackInFlight(item.record, item.offset, phases);
+					}
+				}
+
+				const details: MsgqDetails = {
+					// A buffered batch is injected when the run settles, so every record in it is acted on.
+					items: batch.map((item) => itemOf(item.record, item.address, item.verdict, true)),
+				};
+				entries.push({
+					type: "custom_message",
+					customType: MESSAGE_TYPE,
+					content: formatBatch(batch),
+					display: true,
+					details,
+				});
+			}
 		}
 
 		// The reply convention is advisory, so a question can survive a whole run unanswered. Ask

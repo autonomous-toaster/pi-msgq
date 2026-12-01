@@ -62,8 +62,8 @@ fn parse_ack(raw: &str) -> Result<String, String> {
 pub enum Command {
     /// Publish one message to an address.
     Publish {
-        /// Target address: session/<id>, cwd/<enc>, group/<name>, cli/<who>,
-        /// or a bare name (shorthand for group/<name>).
+        /// Target address: session/<id>, cli/<who>, bus/presence, or a bare name
+        /// (shorthand for session/<name>).
         address: String,
         /// Message body, or '-' to read it from stdin.
         message: Option<String>,
@@ -86,6 +86,12 @@ pub enum Command {
         /// Print the record's id instead of its offset.
         #[arg(long = "print-id")]
         print_id: bool,
+        /// Seal the body to this address, whatever the target is. Repeatable.
+        #[arg(long = "seal-to", value_name = "ADDRESS")]
+        seal_to: Vec<String>,
+        /// Store the body unsealed even when a recipient is known.
+        #[arg(long)]
+        plaintext: bool,
         /// Wait for acknowledgements after publishing.
         #[arg(long = "await")]
         await_ack: bool,
@@ -142,12 +148,9 @@ pub enum Command {
         /// Maximum number of records to print.
         #[arg(long, value_name = "N", default_value_t = 1000)]
         limit: i64,
-        /// Emit raw records as JSON lines.
+        /// Emit one JSON object per record, carrying its position and its verdict.
         #[arg(long)]
         json: bool,
-        /// Wrap each JSON line as {topic, offset, created_at, record}.
-        #[arg(long, requires = "json")]
-        with_offset: bool,
         /// Exit non-zero when retention removed records the caller asked for.
         #[arg(long)]
         strict: bool,
@@ -165,12 +168,9 @@ pub enum Command {
         /// Start from the earliest record.
         #[arg(long)]
         from_start: bool,
-        /// Emit raw records as JSON lines.
+        /// Emit one JSON object per record, carrying its position and its verdict.
         #[arg(long)]
         json: bool,
-        /// Wrap each JSON line as {topic, offset, created_at, record}.
-        #[arg(long, requires = "json")]
-        with_offset: bool,
     },
     /// List addresses that have messages.
     Topics {
@@ -233,6 +233,40 @@ pub enum Command {
         #[arg(value_name = "SHELL")]
         shell: Shell,
     },
+    /// Reach a verdict about records handed in on standard input, one per line.
+    ///
+    /// This is how a client that reads the bus itself obtains the same verdict as a read.
+    Verify {
+        /// Emit one JSON verdict per record instead of a line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open the body of records handed in on standard input, one per line.
+    ///
+    /// A record sealed to somebody else is reported, not failed: that is a fact about the record.
+    Open {
+        /// Emit one JSON outcome per record instead of a line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create this machine's signing key. Never touches a bus.
+    Keygen {
+        /// The principal the key belongs to (default: this user at this host).
+        principal: Option<String>,
+        /// Replace a key that already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print a key's fingerprint, to compare with a peer out of band.
+    Fingerprint {
+        /// The principal whose key to name (default: this user at this host).
+        principal: Option<String>,
+    },
+    /// Record, revoke and list what this reader believes about a peer.
+    Trust {
+        #[command(subcommand)]
+        action: Option<TrustCmd>,
+    },
     /// Database information.
     Db {
         #[command(subcommand)]
@@ -281,6 +315,33 @@ pub enum CursorCmd {
     },
     /// Clear a consumer's offset.
     Reset { consumer: String, topic: String },
+}
+
+#[derive(Subcommand)]
+pub enum TrustCmd {
+    /// Show what is trusted on this bus, and where each anchor came from.
+    List {
+        /// Emit one JSON object instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trust a principal at a fingerprint you obtained out of band.
+    Add {
+        /// The principal to trust. Omitted with --self, which trusts this machine's own key.
+        principal: Option<String>,
+        /// The fingerprint to trust. With --self, defaults to this machine's own key.
+        fingerprint: Option<String>,
+        /// Trust the key this machine signs with, resolved the way publish resolves it.
+        #[arg(long = "self")]
+        this_machine: bool,
+    },
+    /// Stop trusting a principal.
+    Revoke { principal: String },
+    /// Replace a principal's key, retiring the old one and refusing its records.
+    Rotate {
+        principal: String,
+        fingerprint: String,
+    },
 }
 
 #[derive(Subcommand)]

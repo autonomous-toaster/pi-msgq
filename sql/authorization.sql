@@ -19,7 +19,10 @@ ALTER TABLE IF EXISTS msgq.cursor ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL D
 
 DO $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM msgq.cursor)
+    -- Re-key whenever the key does not name the owner, rows or not: a bus that has never been
+    -- written to still has to accept a cursor, and an empty one from an older build has the old key.
+    IF EXISTS (SELECT 1 FROM information_schema.tables
+               WHERE table_schema = 'msgq' AND table_name = 'cursor')
        AND NOT EXISTS (SELECT 1 FROM information_schema.key_column_usage
                        WHERE table_schema = 'msgq' AND table_name = 'cursor'
                          AND constraint_name = 'cursor_pkey' AND column_name = 'owner') THEN
@@ -63,8 +66,8 @@ AS $$
     SELECT regexp_replace(btrim(address, ' /'), '/+', '/', 'g')
 $$;
 
--- A scope is an address and everything beneath it. "group/red" covers "group/red/sub", not
--- "group/redder".
+-- A scope is an address and everything beneath it. "session/red" covers "session/red/sub", not
+-- "session/redder".
 CREATE OR REPLACE FUNCTION msgq.in_scope(address TEXT, scopes TEXT[])
 RETURNS BOOLEAN
 LANGUAGE sql IMMUTABLE
@@ -170,8 +173,10 @@ $$;
 -- Who the stored record says wrote it.
 --
 -- The identity is the default. A record may name an address inside the identity's own scopes,
--- which is how one credential serves several sessions: each process speaks as itself, and none of
--- them can speak as somebody else.
+-- which is how one credential serves several sessions. What the scope check buys is authorization,
+-- not authorship: every session of one principal holds the same credential, so the bus cannot tell
+-- them apart, and one of them can name another's address. Telling sessions apart needs a signature
+-- the reader checks, which lives in the client and not here.
 CREATE OR REPLACE FUNCTION msgq.sender_of(record JSONB, ident msgq.identity)
 RETURNS TEXT
 LANGUAGE plpgsql

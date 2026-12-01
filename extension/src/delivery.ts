@@ -3,6 +3,7 @@
 
 import type { Policy } from "./config.ts";
 import { opaqueBody, type MsgqRecord, recordBody } from "./record.ts";
+import type { MsgqItem } from "./render-text.ts";
 
 /** What to do with a record at delivery time. */
 export type DeliveryPlan =
@@ -28,12 +29,12 @@ export function planDelivery(
 	policy: Policy,
 	selfAddress: string,
 	busy: boolean,
-	trusted: string[] = [],
+	allowed: string[] = [],
 ): DeliveryPlan {
 	if (policy === "display") return "display";
 	if (record.from === selfAddress) return "display";
 	// An empty list means no allowlist is configured; a non-empty one admits only those senders.
-	if (trusted.length > 0 && !trusted.includes(record.from)) return "display";
+	if (allowed.length > 0 && !allowed.includes(record.from)) return "display";
 	if (!TURN_TYPES.includes(record.type) && record.type !== "command") return "display";
 	if (!recordBody(record)) return "display";
 	// A command is delivered as input, and is never gathered into a batch: a batch is one message,
@@ -53,6 +54,8 @@ export interface PendingMessage {
 	commit: () => void;
 	/** The record this one refers to, when it refers to one. */
 	reference?: ReferencedRecord;
+	/** The reader's verdict, carried so the transcript can colour it. */
+	verdict?: MsgqItem["verdict"];
 }
 
 /** Holds turn-bearing records while a run is in progress. */
@@ -65,8 +68,9 @@ export class Coalescer {
 		offset: number,
 		commit: () => void,
 		reference?: ReferencedRecord,
+		verdict?: MsgqItem["verdict"],
 	): void {
-		this.pending.push({ record, address, offset, commit, reference });
+		this.pending.push({ record, address, offset, commit, reference, verdict });
 	}
 
 	get size(): number {
@@ -155,9 +159,15 @@ export interface ReferencedRecord {
 export function formatReference(reference: ReferencedRecord): string {
 	const referent = reference.record;
 	if (!referent) return `[about ${reference.id}]`;
+	const from = `from ${referent.from}`;
+	// A sealed body is bytes nobody here can read: quoting the ciphertext fills the transcript with
+	// base64 and tells the reader less than saying so does.
+	const kid = opaqueBody(referent);
+	if (kid !== undefined) {
+		return `[about ${reference.id} ${from}: a sealed body (key ${kid})]`;
+	}
 	// One line, whatever shape the body had.
 	const body = recordBody(referent).replace(/\s+/g, " ").trim();
-	const from = `from ${referent.from}`;
 	return body
 		? `[about ${reference.id} ${from}: "${body}"]`
 		: `[about ${reference.id} ${from}]`;
@@ -203,11 +213,15 @@ export function formatMessage(
 	record: MsgqRecord,
 	address: string,
 	reference?: ReferencedRecord,
+	verdict?: string,
 ): string {
 	const body = recordBody(record);
 	const about = reference ? [formatReference(reference)] : [];
+	// The verdict travels with the message, never inside it: the renderer above shows the record,
+	// and this is what the model is told about who sent it.
+	const trust = verdict ? [`[msgq] ${verdict}`] : [];
 	if (!wantsReply(record)) {
-		return [`[msgq] from ${record.from} on ${address}`, ...about, body].join("\n");
+		return [`[msgq] from ${record.from} on ${address}`, ...trust, ...about, body].join("\n");
 	}
 	// A soft parenthetical at the end gets ignored: the peer answers into its own
 	// transcript and the asker waits in vain. State the expected action, first, with
@@ -215,6 +229,7 @@ export function formatMessage(
 	return [
 		`[msgq] ${record.from} asks you a question through session ${address}`,
 		'Answer them using the peers tool: {"action":"reply","message":"<your answer>"}',
+		...trust,
 		...about,
 		"",
 		body,
@@ -222,15 +237,15 @@ export function formatMessage(
 }
 
 /** Render a coalesced batch with each record's provenance. */
-export function formatBatch(messages: PendingMessage[]): string {
+export function formatBatch(messages: PendingMessage[], verdicts: string[] = []): string {
 	if (messages.length === 1) {
-		return formatMessage(messages[0].record, messages[0].address, messages[0].reference);
+		return formatMessage(messages[0].record, messages[0].address, messages[0].reference, verdicts[0]);
 	}
 	const blocks = messages.map(
 		(message, index) =>
 			`[${index + 1}] from ${message.record.from} on ${message.address}${
-				message.reference ? `\n${formatReference(message.reference)}` : ""
-			}\n${recordBody(message.record)}`,
+				verdicts[index] ? `\n[msgq] ${verdicts[index]}` : ""
+			}${message.reference ? `\n${formatReference(message.reference)}` : ""}\n${recordBody(message.record)}`,
 	);
 	return [`[msgq] ${messages.length} messages`, ...blocks].join("\n\n");
 }

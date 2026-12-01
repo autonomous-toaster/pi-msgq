@@ -40,7 +40,7 @@ Requires a Rust toolchain with edition 2024 support (Rust 1.85+; the repo pins `
 ## Quick start
 
 ```bash
-# Publish to a group (bare names are shorthand for group/<name>)
+# Publish to a session (a bare name is shorthand for session/<name>)
 msgq publish build.done "tests are green"          # -> prints the assigned offset
 
 # Read without consuming anything
@@ -55,8 +55,8 @@ msgq publish build.done "deploy finished"
 
 ```text
 $ msgq read build.done --from-start
-      1  2026-10-10T21:27:40Z  group/build.done          prompt     cli/you@host  tests are green
-      2  2026-10-10T21:27:45Z  group/build.done          prompt     cli/you@host  deploy finished
+      1  2026-10-10T21:27:40Z  session/build.done          prompt     cli/you@host  tests are green
+      2  2026-10-10T21:27:45Z  session/build.done          prompt     cli/you@host  deploy finished
 ```
 
 ## Concepts
@@ -70,17 +70,16 @@ concept; a message's `to` field always equals the stream name.
   scheme            example                       meaning
   ----------------  ----------------------------  -------------------------------
   session/<id>      session/api-worker            one pi session's inbox
-  cwd/<enc>         cwd/Users-me-proj             every session in that working dir
-  group/<name>      group/backend                 a named group anyone may join
   cli/<who>         cli/alice@mac                 a non-pi producer
-  <bare-name>       build.done                    shorthand for group/build.done
+  bus/presence      bus/presence                  the roster: everyone on the bus
+  <bare-name>       reviewer                      shorthand for session/reviewer
 ```
 
-If an address contains `/`, its prefix must be one of the reserved schemes. Addresses are
-case-sensitive. Empty addresses and scheme-only addresses (`session/`) are rejected.
+If an address contains `/`, its prefix must be one of those three. Addresses are case-sensitive.
+Empty addresses and scheme-only addresses (`session/`) are rejected. `group/` and `cwd/` no longer
+exist: an address names one party, or it names the bus, and never a set of them.
 
-`cwd/<enc>` uses pi's session-directory encoding: strip the leading `/` and replace `/`, `\`,
-and `:` with `-`.
+A bare name means **`session/<name>`**, which is what `/peer reviewer` in the extension already meant.
 
 ### The record
 
@@ -174,6 +173,11 @@ msgq [--db <PATH>] <COMMAND>
 | `cursor get <CONSUMER> <TOPIC>` | print a saved offset, or `0` |
 | `cursor set <CONSUMER> <TOPIC> <OFFSET>` | save an offset (monotonic) |
 | `cursor reset <CONSUMER> <TOPIC>` | clear an offset |
+| `keygen [PRINCIPAL] [--force]` | create this machine's signing key; never touches a bus |
+| `fingerprint [PRINCIPAL]` | print a key's `SHA256:` fingerprint, to compare out of band |
+| `trust [list\|add\|revoke\|rotate]` | record, rotate, revoke and show what this reader believes about a peer; `add --self` pins this machine |
+| `verify [--json]` | reach a verdict about records handed in on standard input, one per line |
+| `open [--json]` | open the body of records handed in on standard input, or say who they are sealed to |
 | `db info` | path, size, contents, protocol version, per-consumer lag, record ages |
 | `prune --older-than <AGE> [--apply]` | remove records older than an age, never one a consumer has not passed |
 
@@ -211,7 +215,7 @@ other.
 ### `read`
 
 ```bash
-msgq read <address>... [--from <N> | --from-start] [--limit <N>] [--json [--with-offset]]
+msgq read <address>... [--from <N> | --from-start] [--limit <N>] [--json]
 ```
 
 - Default start position is the **current end** of each stream — reads do not replay history.
@@ -222,7 +226,7 @@ msgq read <address>... [--from <N> | --from-start] [--limit <N>] [--json [--with
 ### `follow`
 
 ```bash
-msgq follow <address>... --consumer <NAME> [--from <N> | --from-start] [--json [--with-offset]]
+msgq follow <address>... --consumer <NAME> [--from <N> | --from-start] [--json]
 ```
 
 - Resumes from the consumer's saved offset.
@@ -240,19 +244,132 @@ address delivers to every follower.
 
 ### `--json`
 
-`--json` is an **input** format for `publish` and an **output** format for `read`, `follow`,
-`topics`, and `consumers`. As output it emits the raw stored record, one JSON object per line,
-so it pipes straight into `jq`.
+`--json` is an **input** format for `publish` and an **output** format for everything that prints a
+record, a listing or a report, one JSON object per line, so it pipes straight into `jq`.
 
-Add `--with-offset` to `read` or `follow` to wrap each line with where the record sits:
+Every command that prints a whole stored record prints the same shape, as `read` does here:
 
 ```json
-{"topic":"session/planner","offset":42,"created_at":1760000000,"record":{"v":1,"type":"prompt"}}
+{"topic":"session/planner","offset":42,"created_at":1760000000,
+ "verdict":{"state":"unverified","fingerprint":"SHA256:...","reason":"no anchor for this key"},
+ "record":{"v":1,"type":"prompt","from":"session/planner"}}
 ```
 
-That is what a client needs to build a record id (`<address>#<offset>`) for `reply_to`, without
-reading the database itself. It is a CLI output convenience, not part of the wire; without the
-flag the output is unchanged.
+- **`record`** is exactly what the bus stored, byte for byte. Nothing a reader adds appears inside it.
+- **`offset`** is what builds a record id (`<address>#<offset>`) for `reply_to`, without reading the
+database yourself.
+- **`verdict`** is the reader's opinion of the sender: `trusted`, `unverified`, or `refused` with a
+reason. See *Trust* below.
+
+`topics`, `sessions`, `card`, `consumers`, `cursor` and `db info` print their own objects, unchanged.
+
+## Sealing to a recipient
+
+A body can be sealed to the people who should read it, rather than to the whole bus. Each principal's key file yields two keys — the one that signs and a second that agrees a
+content key — so one file and one fingerprint cover both.
+
+```bash
+msgq publish session/alice-1 "the plan is tomorrow"   # sealed to alice, and to you
+msgq read session/alice-1 --from-start --json | jq -c .record | msgq open --json
+```
+
+- A record is sealed to its recipient **and its sender**, so a session can read back what it sent.
+- The body is sealed once with a fresh content key; that key is wrapped once per recipient, each wrap
+  under its own ephemeral X25519. A record does not grow with its audience by more than about 124
+  bytes per reader.
+- Every signed record carries its sender's agreement key in `meta.sig.agree`, inside the bytes the
+  signature covers. That is where a key is found: no directory, and it works with the peer offline.
+  Substituting it breaks the signature.
+- `msgq open` reads records on stdin and answers one outcome per line: the opened record, the
+  recipients it is sealed to, or an algorithm this build lacks. A record sealed to somebody else is a
+  fact about the record, not a failure of the read. `read` opens what it can on its own, so this verb
+  exists for bytes a caller obtained elsewhere — the extension is the caller that needs it.
+- A publish to a `session/` or `cli/` address is sealed to it; a bare name means the same session,
+  and there is no set-naming address left for a bus-wide key to serve.
+- A publish to a party whose agreement key is unknown fails, naming the address: a peer advertises its
+  key on its presence record, so an unknown key means nobody is there. There is no fallback and no
+  `--plaintext`, and no passphrase scheme behind either.
+- Replacing a key archives the one it replaces (`<principal>.<date>.key.retired`), because a record
+  sealed under it stays sealed under it forever. `msgq open` tries the archive, so history keeps
+  opening after a rotation.
+
+## Trust
+
+The envelope says who *wrote* a record. On a shared bus that is the bus's own stamp, applied after a
+scope check, so it is only as honest as whoever runs the database. A reader that needs more verifies
+a signature against a key it was given out of band:
+
+```bash
+msgq keygen                              # a key for this machine, and its fingerprint
+msgq fingerprint                         # the short form a peer compares
+msgq trust add alice SHA256:9fA2c3d4...  # pin a peer you have spoken to
+msgq trust                               # what is trusted, and where each anchor came from
+msgq trust rotate alice SHA256:1b7e...   # replace a key; reports what that refuses
+msgq trust revoke alice
+```
+
+- A publish signs with the principal's key: on a shared bus the identity the credential belongs to,
+  otherwise `user@host`. A key is created on the first publish and reported on standard error, so
+  the offset on standard output stays parseable.
+- `msgq trust` never invents an anchor. Recording requires a principal and a fingerprint typed by a
+  person, and one key belongs to one principal: recording somebody else's key is refused and names
+  who already holds it.
+- `msgq trust add --self [<fingerprint>]` is the one exception, and only because there is no other
+  party to be wrong about: it names the principal this machine signs as and reads the fingerprint
+  from that key, printing both. A fingerprint naming any other key is refused, so the flag cannot
+  become a way to pin a peer without saying whose key it is.
+- Recording over a current key is refused rather than done silently; `trust rotate` is that act, and
+  it moves the old fingerprint to a retired list, reports how many retained records it makes refused,
+  and keeps the retired fingerprint so a refusal can say why.
+- Trust is scoped to one bus, named in `msgq trust` and in `db info`. The keyring lives at
+  `~/.config/msgq/trust/<bus-id>/anchors.json`, where the bus id is a readable slug plus a digest of
+  the canonical location.
+
+Three layers decide, most transient first:
+
+| Layer | Where it comes from | Lives for |
+|---|---|---|
+| `MSGQ_TRUST` | `principal:fingerprint`, comma- or space-separated | one invocation |
+| `MSGQ_TRUST_SESSION` | the pi session's own anchors | the conversation |
+| keyring | `msgq trust add` | until revoked or rotated |
+
+A malformed entry and one principal given two fingerprints are both fatal: skipping either would turn
+a typo into "trusted nobody", or a conflict into a coin flip. When two layers name different
+fingerprints for one principal, the more transient wins and the disagreement is printed. Neither the
+environment nor a session ever writes the keyring.
+
+### Verdicts
+
+Every record printed by `read`, `follow` or `ask` carries a verdict beside it: `trusted` when the
+signature verifies against a current anchor, `unverified` when there is no usable signature or no
+anchor for the key, and `refused` when the signature is broken or the key was retired. The rules, in
+order:
+
+1. A broken signature is refused whatever the anchors say: a record whose bytes changed is not the
+   record that was signed.
+2. A signature from a current anchor is trusted.
+3. A signature from a retired key is refused, naming the date of retirement.
+4. Anything else is unverified, and stays unverified however many times it speaks.
+
+Verification happens before a sealed body is opened, because the signature covers the bytes that are
+stored rather than the plaintext they become.
+
+A record with no usable signature is refused on read unless the invocation sets `MSGQ_INSECURE=1`.
+Nothing is exempt: presence and acknowledgements are signed too, because a reader routes on them. A
+refused record is still printed, with its reason, and the read exits non-zero.
+
+`msgq verify` answers the same question for a client that reads the bus itself, so there is one
+implementation of the check rather than two:
+
+```bash
+msgq verify --json <<'JSON'
+{"v":1,"type":"prompt","from":"session/a","to":"session/b","message":"hi"}
+JSON
+# {"fingerprint":null,"reason":"no usable signature","state":"unverified"}
+```
+
+It reads one record per line and prints one verdict per line, in order; a line that is not a record
+is reported as unverified with a reason and does not stop the run.
 
 ## Exit codes
 
@@ -283,7 +400,7 @@ record contract and address grammar stay independent of it.
 ## Presence
 
 Live participants advertise themselves with a short **record** on the presence address
-(`group/presence`): renewed while they run, retracted when they stop. `msgq sessions` reads them.
+(`bus/presence`): renewed while they run, retracted when they stop. `msgq sessions` reads them.
 
 ```text
 $ msgq sessions
@@ -345,8 +462,8 @@ Presence is a record, so it is not a pi feature: any process that can publish ca
 nothing but this CLI.
 
 ```bash
-msgq publish group/presence --json '{
-  "v": 1, "type": "event", "from": "cli/nightly-build@host", "to": "group/presence",
+msgq publish bus/presence --json '{
+  "v": 1, "type": "event", "from": "cli/nightly-build@host", "to": "bus/presence",
   "event": {"kind": "presence", "state": "busy", "ttl": 600, "participant": "nightly-build",
             "card": {"project": "github.com/org/repo", "branch": "main", "path": "src"}}
 }'

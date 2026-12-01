@@ -107,7 +107,8 @@ about acknowledgements SHALL exist in the envelope.
 
 T5.5 ALWAYS, presence SHALL be an `event` record with `event.kind` of `presence`.
 T5.5 ALWAYS, a presence record SHALL carry a `state` and a lifetime.
-T5.5 ALWAYS, presence SHALL travel to one well-known address per scope.
+T5.5 ALWAYS, presence SHALL travel to one well-known address per scope, under the `bus` scheme.
+T5.5 ALWAYS, a presence record SHALL NOT be sealed: it is public metadata that every participant reads.
 T5.5 ALWAYS, a participant SHALL count as live while the newest presence record is younger than the declared lifetime.
 T5.5 ALWAYS, the bus SHALL judge liveness by recorded time.
 T5.5 ALWAYS, a roster SHALL list only the participants of the roster scope.
@@ -128,6 +129,11 @@ T5.5 ALWAYS, a clean shutdown SHALL publish a presence record that retracts the 
 #### Scenario: Scopes do not see each other
 - **WHEN** two participants publish presence in different scopes
 - **THEN** each roster SHALL list only the participants of one scope
+
+#### Scenario: The roster is readable by everybody
+- **WHEN** a client with no key of its own reads the presence address
+- **THEN** the record SHALL be readable and SHALL NOT be sealed, and its signature SHALL carry the
+  participant's agreement key
 
 ### Requirement: Correlation travels in `meta`
 
@@ -232,15 +238,26 @@ T1.5 ALWAYS, a reader SHALL NOT treat an unreadable body as content.
 
 T1.3 ALWAYS, an encoded body SHALL carry a `meta.enc` declaration.
 T1.3 ALWAYS, a client SHALL preserve an unrecognized `meta.enc` key.
+T1.3 ALWAYS, a declaration SHALL name the algorithm, the additional data it was sealed under, and the parties who can open it.
 T6.3 ALWAYS, a reader SHALL treat an unhonourable `meta.enc` as an opaque body.
 
 #### Scenario: Declaration travels in meta
 - **WHEN** a sender encodes a body for a reader
-- **THEN** `meta.enc` SHALL name the encoding and the key identifier
+- **THEN** `meta.enc` SHALL name the encoding and the parties who can open it
 
 #### Scenario: Ignoring the declaration is harmless
 - **WHEN** a client reads a record with a `meta.enc` value that the client does not understand
 - **THEN** the client SHALL preserve the key and SHALL NOT fail
+
+#### Scenario: The declaration names who can open it
+- **WHEN** a body is sealed to recipients
+- **THEN** the declaration SHALL name, for each of them, the fingerprint of the key that opens it, and
+  SHALL name no key material beyond the ephemeral public keys
+
+#### Scenario: One binding
+- **WHEN** a body is sealed
+- **THEN** its additional data SHALL bind the canonical sender and the address, and there SHALL be no
+  older binding to accept
 
 ### Requirement: Answering is requested in `meta.reply`
 
@@ -258,7 +275,8 @@ T1.3 ALWAYS, a reader SHALL NOT interpret the body of a reply request.
 
 ### Requirement: An encoded body is declared
 
-T2.1 ALWAYS, a sealed body SHALL declare an algorithm and a key identifier in the record metadata.
+T2.1 ALWAYS, a sealed body SHALL declare an algorithm and the parties who can open it in the record metadata.
+T2.1 ALWAYS, a sealed body MAY declare more than one recipient, each with its own ephemeral key.
 T2.1 ALWAYS, the record envelope SHALL stay readable.
 T2.1 ALWAYS, a presence body SHALL stay readable.
 T2.1 ALWAYS, an acknowledgement body SHALL stay readable.
@@ -266,6 +284,11 @@ T2.1 ALWAYS, an acknowledgement body SHALL stay readable.
 #### Scenario: A reader that knows no encoding
 - **WHEN** a reader meets a declaration that the reader does not recognize
 - **THEN** the reader SHALL preserve the record and SHALL treat the body as opaque
+
+#### Scenario: A recipient list is additive
+- **WHEN** a `v: 1` reader that predates this convention meets a record sealed to recipients
+- **THEN** it SHALL preserve the record and treat the body as opaque, exactly as for any encoding it
+  does not implement
 
 ### Requirement: A reader preserves what the reader cannot open
 
@@ -276,6 +299,10 @@ T2.3 ALWAYS, a reader SHALL rewrite no stored record.
 - **WHEN** a client reads a sealed record without the key
 - **THEN** the stored record SHALL stay unchanged
 
+#### Scenario: The bus file holds no plaintext body
+- **WHEN** an operator searches the bus file for a known message body that was sealed
+- **THEN** the search SHALL find no match
+
 ### Requirement: Fixtures cover an encoded body
 
 T5.1 ALWAYS, the fixtures SHALL hold a sealed body.
@@ -285,3 +312,111 @@ T5.1 ALWAYS, the fixtures SHALL hold one stream with a plaintext body and a seal
 #### Scenario: Both clients read the fixtures
 - **WHEN** either client runs the fixtures
 - **THEN** both clients SHALL agree on every encoded case
+
+### Requirement: A record may carry a signature
+
+A record MAY carry a signature in `meta.sig`. The signature SHALL name the algorithm and the public
+key that produced it, and SHALL cover the record's canonical sender, its canonical address, and its
+body. A record without `meta.sig` SHALL remain a well-formed record.
+
+#### Scenario: A signed record is well formed
+
+- **WHEN** a client publishes a signed record
+- **THEN** the record SHALL carry `meta.sig` naming the algorithm, the public key and the signature
+
+#### Scenario: An unsigned record is well formed
+
+- **WHEN** a client publishes a record with no signature
+- **THEN** the record SHALL be accepted by the envelope rules exactly as before
+
+#### Scenario: The signature field is additive
+
+- **WHEN** a `v: 1` reader that does not verify meets a signed record
+- **THEN** it SHALL preserve `meta.sig` and SHALL read the record
+
+### Requirement: The signed bytes are canonical and fixed
+
+The bytes a signature covers SHALL be a deterministic encoding of the canonical sender, the
+canonical address, and the body as stored. Two spellings of the same sender or address SHALL produce
+the same signed bytes. The signed bytes SHALL NOT include any field that the bus may rewrite.
+
+#### Scenario: Two spellings sign the same
+
+- **WHEN** the same sender and address are spelled two ways that canonicalize to one form
+- **THEN** a signature over one SHALL verify against the other
+
+#### Scenario: A replayed signature does not move
+
+- **WHEN** a signature made for one sender and address is presented with a different sender or
+  address
+- **THEN** the signature SHALL fail to verify
+
+#### Scenario: A rewritten sender is caught
+
+- **WHEN** a stored record's sender differs from the sender the signature covers
+- **THEN** a verifying reader SHALL refuse the record
+
+### Requirement: The signature is readable without the body
+
+A reader SHALL read `meta.sig` without opening the body, and SHALL verify the signature without
+requiring the body to be readable as content. A sealed body SHALL be signed as stored bytes.
+
+#### Scenario: A sealed body is verifiable
+
+- **WHEN** a reader holds no key for a sealed body but holds the sender's anchor
+- **THEN** the reader SHALL still reach a verdict about the signature
+
+#### Scenario: The envelope stays readable
+
+- **WHEN** a reader that can verify meets a signed record
+- **THEN** the sender, the address, the offset and the signature SHALL be readable without the body
+
+### Requirement: An unimplemented algorithm is not trust
+
+A reader that does not implement the algorithm a record names SHALL report the record as unverified
+and SHALL NOT report it as trusted or as refused.
+
+#### Scenario: An unknown algorithm is tolerated
+
+- **WHEN** a record names a signature algorithm the reader does not implement
+- **THEN** the reader SHALL deliver the record as unverified and consumption SHALL continue
+
+#### Scenario: A new algorithm needs no version bump
+
+- **WHEN** an algorithm is added to the vocabulary
+- **THEN** `v` SHALL remain unchanged and readers of the previous version SHALL keep reading
+
+### Requirement: Signed and unsigned records share one stream
+
+A stream MAY hold both signed and unsigned records. A reader SHALL apply its verdict rules per
+record, and SHALL NOT treat the presence of unsigned history as making a later signed record
+untrusted.
+
+#### Scenario: Mixed history is per record
+
+- **WHEN** a stream holds an unsigned record and a signed record
+- **THEN** each SHALL receive its own verdict
+
+#### Scenario: History is never rewritten
+
+- **WHEN** a reader meets unsigned history on a strict bus
+- **THEN** the reader SHALL refuse to read it unless the bus permits it, and SHALL rewrite no stored
+  record
+
+### Requirement: A record advertises its sender's agreement key
+
+A record MAY carry an agreement key in `meta.sig.agree`: a public key of a second kind, used only to
+agree a content key with a sender. It SHALL be inside the bytes the signature covers, so a substituted
+key fails verification. It SHALL NOT be used to verify a signature.
+
+#### Scenario: The key travels with the signature
+- **WHEN** a client signs a record
+- **THEN** the record MAY carry `meta.sig.agree`, and the signature SHALL cover it
+
+#### Scenario: One key, one purpose
+- **WHEN** a reader verifies a signature
+- **THEN** it SHALL use the signing key only, and SHALL NOT accept an agreement key in its place
+
+#### Scenario: An absent agreement key is not an error
+- **WHEN** a signed record carries no `meta.sig.agree`
+- **THEN** the record SHALL be readable, and the sender SHALL be treated as reachable only unsealed

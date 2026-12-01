@@ -12,7 +12,9 @@ through the CLI without owning its process.
 The extension SHALL be loadable ad hoc from a directory with `pi -e <path>` without being
 installed or published. It SHALL begin its work on the session start event and SHALL NOT start
 long-lived resources when its factory runs. It SHALL release all resources on session shutdown,
-and cleanup SHALL be idempotent across reload, session replacement, and process exit.
+and cleanup SHALL be idempotent across reload, session replacement, and process exit. A release
+caused by a failed subscription SHALL end only that subscription, not the session's ability to
+consume.
 
 #### Scenario: Loaded from a directory
 - **WHEN** pi starts with `-e ./extension`
@@ -29,6 +31,10 @@ and cleanup SHALL be idempotent across reload, session replacement, and process 
 #### Scenario: Idempotent shutdown
 - **WHEN** shutdown runs more than once for the same runtime
 - **THEN** releasing resources a second time has no effect and raises no error
+
+#### Scenario: A broken subscription is not a shutdown
+- **WHEN** a subscription fails and is rebuilt
+- **THEN** the bus handle, the presence clock, and the other subscriptions SHALL stay as they were
 
 ### Requirement: Bus access
 
@@ -76,12 +82,17 @@ be subscribed independently, and an invalid address SHALL disable the extension 
 message rather than being ignored.
 
 #### Scenario: Extra group topics
-- **WHEN** configuration lists `group/backend` and `group/ci`
+- **WHEN** configuration lists `session/backend` and `session/ci`
 - **THEN** the extension subscribes to both in addition to its own address
 
 #### Scenario: Invalid address
 - **WHEN** configuration contains an address with an unknown scheme
 - **THEN** the extension reports the error and does not start consuming
+
+#### Scenario: A scheme that no longer exists
+- **WHEN** configuration lists `group/backend`
+- **THEN** the extension reports that the scheme is gone, names the ones that exist, and does not start
+  consuming
 
 ### Requirement: Consumer identity and isolation
 The extension SHALL use a consumer identity that is unique per session, formed from the session
@@ -237,13 +248,22 @@ A record whose sender address equals the session's own address SHALL NOT start a
 
 ### Requirement: Graceful degradation
 
-T6.4 IF the bus is unreadable, THEN the extension SHALL report the extension disabled.
+T6.4 IF the bus is unreadable, THEN the extension SHALL retry and report the detachment.
+T6.4 IF the configuration is unusable, THEN the extension SHALL report the extension disabled.
 T6.4 IF the credential is rejected, THEN the extension SHALL report that the session cannot write.
 T6.4 IF a record carries an unsupported version, THEN the extension SHALL skip the record.
 T6.4 IF a session cannot write, THEN the reported state SHALL name the credential problem.
 
 #### Scenario: Unreadable bus
 - **WHEN** the bus cannot be opened
+- **THEN** the extension SHALL retry and SHALL keep the session running
+
+#### Scenario: A failed subscription is rebuilt
+- **WHEN** a subscription fails mid-session
+- **THEN** the extension SHALL rebuild it from the saved offset instead of disabling itself
+
+#### Scenario: Unusable configuration disables
+- **WHEN** the configuration names an unknown policy or an unknown address scheme
 - **THEN** the extension SHALL report that the extension is disabled
 
 #### Scenario: Unsupported record version
@@ -938,3 +958,226 @@ T4.1 ALWAYS, the identity report SHALL name the key state.
 #### Scenario: The session survives a sealed record
 - **WHEN** a session holds no key and receives a sealed record
 - **THEN** the session SHALL stay running and SHALL report the key problem
+
+### Requirement: Trusting a peer is a command, not a tool
+
+The extension SHALL expose trust through a user-initiated command and SHALL NOT expose it as a tool
+the model can call. A record's content SHALL NOT cause a trust anchor to be written.
+
+#### Scenario: The model cannot pin a peer
+
+- **WHEN** the model asks to trust a sender, whatever the reason
+- **THEN** no anchor SHALL be written
+
+#### Scenario: The operator pins a peer
+
+- **WHEN** a person runs the trust command with a principal and a fingerprint
+- **THEN** the extension SHALL record the anchor and report it
+
+#### Scenario: A message cannot request trust
+
+- **WHEN** a delivered record asks to be trusted or carries a key for adoption
+- **THEN** the extension SHALL record nothing and SHALL leave the sender unverified
+
+### Requirement: The trust command reports where each anchor lives
+
+The trust command SHALL show the bus it applies to, the durable anchors of that bus, the anchors of
+the current session, and any principal whose layers disagree. Recording an anchor SHALL default to
+the durable layer, and SHALL write to the session layer only when the caller asks for it.
+
+#### Scenario: Status separates the layers
+
+- **WHEN** a person runs the trust command with nothing to record
+- **THEN** it SHALL report the bus, the durable anchors, the session anchors and any disagreement
+
+#### Scenario: Default is durable
+
+- **WHEN** a person records an anchor without naming a layer
+- **THEN** the anchor SHALL persist for later sessions on that bus
+
+#### Scenario: A session anchor dies with the session
+
+- **WHEN** a person records an anchor for the current session only
+- **THEN** it SHALL apply while the session lives and SHALL NOT be reported by a later session
+
+### Requirement: The extension writes nothing it cannot sign
+
+The extension SHALL publish its own records — presence and acknowledgements — through the client, so
+that every record it writes carries a signature from the same key as the messages it sends. The
+extension SHALL NOT write a record directly to a bus, and the reader SHALL need no rule that exempts
+a kind of record from verification.
+
+#### Scenario: Presence is signed
+
+- **WHEN** the session registers or renews its presence
+- **THEN** the presence record SHALL carry the session's signature
+
+#### Scenario: An acknowledgement is signed
+
+- **WHEN** the session reports a lifecycle phase for a delivered record
+- **THEN** the acknowledgement SHALL carry the session's signature
+
+#### Scenario: No record kind is exempt from verification
+
+- **WHEN** a reader meets a record that looks like presence or an acknowledgement and carries no
+  signature
+- **THEN** the reader SHALL apply the same verdict rules it applies to any other record
+
+### Requirement: The extension consults one bus
+
+The extension SHALL resolve trust against the bus it is connected to and SHALL NOT consult anchors
+recorded for any other bus. The bus SHALL be fixed for the life of the session.
+
+#### Scenario: A hub anchor does not apply locally
+
+- **WHEN** the session is connected to a local file bus
+- **THEN** anchors recorded for a shared server bus SHALL NOT make any sender trusted
+
+#### Scenario: The report names its bus
+
+- **WHEN** the trust command reports anchors
+- **THEN** it SHALL name the bus those anchors belong to
+
+### Requirement: Every delivered record shows its verdict
+
+The extension SHALL render each record with its verdict — trusted, unverified or refused — and
+SHALL NOT hide an unverified record. A refused record SHALL be shown as refused with its reason
+rather than dropped silently. The verdict SHALL come from the client's verification surface rather
+than being computed again in the extension, so that one implementation decides what a record is.
+
+#### Scenario: A stranger is shown as unverified
+
+- **WHEN** a record arrives signed by a key the session holds no anchor for
+- **THEN** it SHALL be delivered and marked unverified
+
+#### Scenario: A broken signature is shown as refused
+
+- **WHEN** a record's signature does not verify
+- **THEN** it SHALL be shown as refused with the reason and SHALL NOT be delivered as ordinary
+  content
+
+#### Scenario: A retired key is not a stranger
+
+- **WHEN** a record is signed by a key the current keyring retires
+- **THEN** it SHALL be shown as refused for the retirement, not as unverified
+
+### Requirement: The session counts whom it has not pinned
+
+The extension SHALL report, in the trust command's status, how many records delivered in the session
+came from unverified senders, so that an operator sees the peers they have not pinned.
+
+#### Scenario: Unpinned peers are counted
+
+- **WHEN** a session has delivered records from senders with no anchor
+- **THEN** the status SHALL name how many records those senders accounted for
+
+### Requirement: Presence goes to the bus roster and is never sealed
+
+The extension SHALL publish its presence to `bus/presence`, or `bus/<scope>/presence` when a scope is
+configured, and SHALL leave that record unsealed. The roster is public metadata that every participant
+reads, and a client with no key must still be able to find the participants and their agreement keys.
+
+#### Scenario: Presence is published to the roster address
+- **WHEN** a session registers or renews its presence
+- **THEN** the record SHALL be written to the `bus` roster address for its scope
+
+#### Scenario: Presence is never sealed
+- **WHEN** key material is configured for the session
+- **THEN** the presence record SHALL still be stored unsealed, and its signature SHALL carry the
+  session's agreement key
+
+#### Scenario: The roster is readable without a key
+- **WHEN** a session with no key of its own reads the roster
+- **THEN** it SHALL read every presence record and learn each participant's agreement key
+
+### Requirement: Attachment is a state the extension rebuilds
+
+The extension SHALL treat its bus subscription as state that is rebuilt, not as an event that
+either succeeds once or ends the session's ability to consume. A failed read, a lost wake, or a
+closed subscription SHALL leave the persisted offset untouched and the intent to consume intact,
+and the extension SHALL retry the same address with the same consumer identity.
+
+#### Scenario: A failed read retries with the same cursor
+- **WHEN** reading from the bus throws while the session is running
+- **THEN** the extension SHALL retry that address from the offset it had already persisted
+- **AND** the session SHALL continue its turn without waiting for the retry
+
+#### Scenario: Retry is bounded and backed off
+- **WHEN** consecutive reads keep failing
+- **THEN** the delay between attempts SHALL grow to a cap rather than spin
+- **AND** the extension SHALL keep retrying for as long as the session lives
+
+#### Scenario: A lost subscription is rebuilt at a turn boundary
+- **WHEN** the session settles a turn while any subscribed address is not attached
+- **THEN** the extension SHALL attempt to attach that address before the turn ends
+
+#### Scenario: A restarted session attaches again
+- **WHEN** a session starts from a saved transcript
+- **THEN** the extension SHALL attach to every configured address from the offset already stored for its consumer
+- **AND** it SHALL do so whether or not the previous process shut down cleanly
+
+#### Scenario: A failed attach skips no record
+- **WHEN** an attach attempt fails before any record is read
+- **THEN** the persisted offset SHALL be unchanged
+- **AND** the records that arrive in the meantime SHALL be delivered after a later attempt
+
+### Requirement: A replayed backlog is announced
+
+When the extension attaches to an address whose persisted offset is behind the newest record, it
+SHALL deliver from that offset, not from the end of the stream, and SHALL report how many records
+were waiting before delivering them.
+
+#### Scenario: The backlog is counted before it is read
+- **WHEN** the extension attaches with a saved offset behind the head of the address
+- **THEN** the session SHALL be told how many records were waiting
+
+#### Scenario: An attached extension says nothing extra
+- **WHEN** the extension attaches with a saved offset at the head of the address
+- **THEN** no replay announcement SHALL be produced
+
+#### Scenario: Replay neither duplicates nor drops
+- **WHEN** a backlog is replayed after a failure
+- **THEN** every record after the saved offset SHALL be delivered exactly once
+
+### Requirement: Loss and recovery are visible to the session
+
+A delivery failure and the recovery from it SHALL appear in the session's transcript as msgq
+records, with the reason and the affected address, and SHALL NOT exist only as a transient UI
+notification. The session's status SHALL state whether it is attached, detached and retrying, or
+disabled.
+
+#### Scenario: A detachment is readable by the model
+- **WHEN** the extension cannot read from an address
+- **THEN** a msgq record in the transcript SHALL name the address and the failure
+- **AND** the session SHALL be able to tell that it cannot receive
+
+#### Scenario: Recovery precedes the backlog
+- **WHEN** a detached extension attaches again
+- **THEN** the transcript SHALL report the recovery before the replayed records
+
+#### Scenario: The status never claims attachment that failed
+- **WHEN** no address is attached
+- **THEN** the status slot SHALL say so rather than report the configured subscription count
+
+#### Scenario: A UI-less session still records the failure
+- **WHEN** the extension cannot read from an address in a session without a UI
+- **THEN** the transcript SHALL still carry the failure and the recovery
+
+### Requirement: A session that cannot receive does not claim to be reachable
+
+While the extension is detached it SHALL stop renewing its presence lease, and it SHALL publish
+presence again only after it is attached. A roster entry promises delivery, so a session that
+cannot consume SHALL NOT keep advertising itself as available.
+
+#### Scenario: Detachment stops the renewal
+- **WHEN** the extension is detached from every configured address
+- **THEN** it SHALL stop renewing its presence lease
+- **AND** its roster entry SHALL expire instead of staying current
+
+#### Scenario: Recovery republishes presence
+- **WHEN** a detached extension attaches again
+- **THEN** it SHALL publish its presence in the current state before the next renewal interval
+
+#### Scenario: A peer does not address a detached session by discovery
+- **WHEN** a peer lists the roster after a detached session's lease has expired
+- **THEN** that session SHALL NOT be offered as available

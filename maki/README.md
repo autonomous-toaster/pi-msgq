@@ -46,10 +46,10 @@ every instance look like every other one and silently drop their traffic as self
 | `name` | none | alias address, followed **in addition** to `session/<session-id>`: `session/<name>`, or a full address when it contains `/` |
 | `policy` | `"honor"` | `honor` acts on the record type; `display` only shows messages and never starts a turn |
 | `trust` | every sender | list (or comma string) of addresses allowed to act; others are display-only |
-| `presence` | `true` | advertise on `group/presence` so `msgq sessions` lists the session |
+| `presence` | `true` | advertise on `bus/presence` so `msgq sessions` lists the session |
 | `bin` | `$MSGQ_BIN` or `msgq` | the CLI to run |
 | `db` | `$MSGQ_DB_URI`, else `$MSGQ_DB`, else the CLI default | bus location |
-| `topics` | none | extra addresses to follow, e.g. `{ "group/ci" }` |
+| `topics` | none | extra addresses to follow, e.g. `{ "session/ci" }` |
 | `ttl` | `30` | presence lease, in seconds |
 | `presence_every_ms` | `10000` | presence renewal interval |
 | `context` | `"auto"` | derive the locator card from the current directory; `"off"` disables it |
@@ -60,7 +60,7 @@ require("msgq").setup({
   name = "planner",
   policy = "honor",
   trust = { "cli/alice@mac", "session/orchestrator" },
-  topics = { "group/ci" },
+  topics = { "session/ci" },
 })
 ```
 
@@ -108,7 +108,7 @@ are terminal and send nothing further.
 | `/reply [message]` | answer the message received most recently |
 
 With no message, the command opens `$EDITOR` on a draft; an empty or abandoned draft sends
-nothing. Addresses that carry a scheme (`cli/`, `group/`, `cwd/`) are passed to the CLI as typed.
+nothing. Addresses that carry a scheme (`cli/`, `session/`, `cwd/`) are passed to the CLI as typed.
 Sending from a command publishes as this session and asks to be told when the peer's run ends.
 
 ## The `msgq` tool
@@ -132,7 +132,7 @@ sender's address.
 
 ## Identity and presence
 
-The session advertises itself on `group/presence` while it runs, so `msgq sessions` lists it with
+The session advertises itself on `bus/presence` while it runs, so `msgq sessions` lists it with
 `idle` / `busy` / `blocked`. The record is published from `session/<session-id>` (the unique
 address) with the configured name as its alias, so several instances sharing one alias stay
 distinguishable. A clean session end retracts the record; a crash ages out after the TTL.
@@ -174,10 +174,10 @@ session/CgiccyNbdVnFfcih8JHyG
 
 ## How it works
 
-`msgq follow <address>… --consumer maki#<session-id> --json --with-offset` runs as a
-session-scoped job, following `session/<session-id>` and any configured alias. `--with-offset`
-wraps each record with `{topic, offset, created_at, record}`, which is how a reply and an
-acknowledgement can name `<address>#<offset>`. The consumer is unique per session, so two maki
+`msgq follow <address>… --consumer maki#<session-id> --json` runs as a
+session-scoped job, following `session/<session-id>` and any configured alias. Every line carries
+`{topic, offset, created_at, verdict, record}`, which is how a reply and an acknowledgement can
+name `<address>#<offset>` and how the plugin sees who a record is really from. The consumer is unique per session, so two maki
 instances may follow the same alias and each get its own cursor instead of fighting over the
 follow lock. `/reload` adopts the running job instead of starting a second one.
 
@@ -202,5 +202,6 @@ follow lock. `/reload` adopts the running job instead of starting a second one.
 | nothing arrives | wrong name; `/peers me` shows the addresses, `msgq consumers` shows what is followed |
 | a message shows but the agent ignores it | `policy = "display"`, or the sender is outside `trust` |
 | `unsupported msgq protocol version` | the record's `v` is not 1 |
-| `follow line has no offset` | an older `msgq` without `--with-offset`; rebuild/install the CLI |
+| `follow line has no offset` | an older `msgq` whose `--json` printed the bare record; rebuild/install the CLI |
+| a body shows as base64 | the record is sealed and maki holds no keys; it has no passphrase and no key file, so it shows the bytes it received |
 | follow job keeps restarting | `msgq` is missing or the database is unreadable; check `/peers me` last error |

@@ -7,7 +7,7 @@ use serde_json::json;
 
 use msgq::address;
 use msgq::card::{self, PathMode};
-use msgq::cli::{Cli, Command, ConsumersCmd, CursorCmd, DbCmd, Shell};
+use msgq::cli::{Cli, Command, ConsumersCmd, CursorCmd, DbCmd, Shell, TrustCmd};
 use msgq::commands::{self, AskArgs, ConsumersAction, CursorAction, FromSpec, PublishArgs};
 use msgq::completion;
 use msgq::error::Error;
@@ -38,6 +38,8 @@ fn run(cli: Cli) -> Result<(), Error> {
             ack,
             reply_to,
             print_id,
+            seal_to,
+            plaintext,
             await_ack,
             timeout,
         } => commands::publish(
@@ -51,6 +53,8 @@ fn run(cli: Cli) -> Result<(), Error> {
                 ack,
                 reply_to,
                 print_id,
+                seal_to,
+                plaintext,
                 await_ack,
                 timeout,
             },
@@ -87,7 +91,6 @@ fn run(cli: Cli) -> Result<(), Error> {
             from_start,
             limit,
             json,
-            with_offset,
             strict,
         } => commands::read(
             &db,
@@ -95,7 +98,6 @@ fn run(cli: Cli) -> Result<(), Error> {
             from_spec(from, from_start)?,
             limit,
             json,
-            with_offset,
             strict,
         ),
         Command::Follow {
@@ -104,14 +106,12 @@ fn run(cli: Cli) -> Result<(), Error> {
             from,
             from_start,
             json,
-            with_offset,
         } => commands::follow(
             &db,
             &addresses,
             &consumer,
             from_spec(from, from_start)?,
             json,
-            with_offset,
         ),
         Command::Topics { json, names, card } => commands::topics(&db, json, names, card),
         Command::Sessions {
@@ -194,6 +194,28 @@ fn run(cli: Cli) -> Result<(), Error> {
             }
             Ok(())
         }
+        Command::Verify { json } => commands::verify(&db, json),
+        Command::Open { json } => commands::open_records(&db, json),
+        Command::Trust { action } => match action.unwrap_or(TrustCmd::List { json: false }) {
+            TrustCmd::List { json } => commands::trust_list(&db, json),
+            TrustCmd::Add {
+                principal,
+                fingerprint,
+                this_machine,
+            } => commands::trust_add(
+                &db,
+                principal.as_deref(),
+                fingerprint.as_deref(),
+                this_machine,
+            ),
+            TrustCmd::Revoke { principal } => commands::trust_revoke(&db, &principal),
+            TrustCmd::Rotate {
+                principal,
+                fingerprint,
+            } => commands::trust_rotate(&db, &principal, &fingerprint),
+        },
+        Command::Keygen { principal, force } => commands::keygen(&db, principal, force),
+        Command::Fingerprint { principal } => commands::fingerprint(&db, principal),
         Command::Db { action } => match action {
             DbCmd::Info => commands::db_info(&db),
         },

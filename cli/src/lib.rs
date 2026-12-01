@@ -10,12 +10,15 @@ pub mod cli;
 pub mod commands;
 pub mod completion;
 pub mod config;
+pub mod envelope;
 pub mod error;
+pub mod keys;
 pub mod pg;
 pub mod presence;
 pub mod record;
 pub mod seal;
 pub mod store;
+pub mod trust;
 
 /// Package version.
 pub fn version() -> &'static str {

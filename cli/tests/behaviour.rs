@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use msgq::config::Target;
+use msgq::store::Store;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_msgq")
 }
@@ -82,11 +85,14 @@ fn exclusive(dsn: &str) -> postgres::Client {
 
 /// A credential the behaviour cases may use, with scopes over every address the fixtures name.
 fn credential(dsn: &str) -> String {
+    // Opening the bus is what installs its schema, and this runs before anything else touches the
+    // database: a fresh test database has pgmq and nothing of msgq's.
+    Store::open_with(&Target::Shared(dsn.to_string()), None).expect("the shared engine must open");
     let mut client =
         postgres::Client::connect(dsn, postgres::NoTls).expect("the test database must accept");
     client
         .query_one(
-            "SELECT msgq.register_identity('behaviour', ARRAY['group','session','cwd','cli'])",
+            "SELECT msgq.register_identity('behaviour', ARRAY['session','cwd','cli'])",
             &[],
         )
         .expect("an identity must be mintable")
@@ -156,6 +162,9 @@ impl Bus {
         command.arg("--db").arg(self.location()).args(args);
         // A scope in the caller's shell would move the roster out from under the fixtures.
         command.env_remove("MSGQ_SCOPE");
+        // These fixtures write bytes rather than sign records, so what they read back is unsigned by
+        // construction. A strict bus refuses that — which is the rule working; the fixture asks.
+        command.env("MSGQ_INSECURE", "1");
         if let Bus::Shared { token, .. } = self {
             command.env("MSGQ_TOKEN", token);
         }
@@ -177,10 +186,36 @@ impl Bus {
         out.stdout
     }
 
+    /// Write a record the way the engine sees one: bytes, as given.
+    ///
+    /// These fixtures test ordering, retention and cursors, which have nothing to do with sealing. A
+    /// client may no longer write a body that is not sealed to a party, so the fixture stops being a
+    /// client and becomes what the engine stores: this is the one shape that is allowed to publish
+    /// plaintext, and it exists only in tests.
     fn publish(&self, address: &str, body: &str) {
-        self.ok(&["publish", address, body]);
-    }
+        use msgq::config::Target;
+        use msgq::store::{Bus as _, Store};
 
+        let target = match self {
+            Bus::Local(path) => Target::Local(path.clone()),
+            Bus::Shared { dsn, .. } => Target::Shared(dsn.clone()),
+        };
+        let credential = match self {
+            Bus::Local(_) => None,
+            Bus::Shared { token, .. } => Some(token.clone()),
+        };
+        let (store, _) = Store::open_with(&target, credential).expect("the fixture bus opens");
+        let record = serde_json::json!({
+            "v": 1,
+            "type": "note",
+            "from": "session/fixture",
+            "to": address,
+            "message": body,
+        });
+        store
+            .publish(address, &record)
+            .expect("the engine stores what it is given");
+    }
     /// Push records past a one-second window. The clock is the engine's, so the only honest way to
     /// age a record is to wait for it.
     fn age_out(&self) {
@@ -199,9 +234,9 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
     match name {
         "ordering" => {
             for i in 0..3 {
-                bus.publish("group/a", &format!("record {i}"));
+                bus.publish("session/a", &format!("record {i}"));
             }
-            let out = bus.ok(&["read", "group/a", "--from-start"]);
+            let out = bus.ok(&["read", "session/a", "--from-start"]);
             let order: Vec<&str> = out
                 .lines()
                 .filter_map(|line| line.split_whitespace().last())
@@ -211,20 +246,20 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
             }
         }
         "cursor-monotonic" => {
-            bus.publish("group/a", "one");
-            bus.publish("group/a", "two");
-            bus.ok(&["cursor", "set", "worker#c", "group/a", "2"]);
-            bus.ok(&["cursor", "set", "worker#c", "group/a", "1"]);
-            let value = bus.ok(&["cursor", "get", "worker#c", "group/a"]);
+            bus.publish("session/a", "one");
+            bus.publish("session/a", "two");
+            bus.ok(&["cursor", "set", "worker#c", "session/a", "2"]);
+            bus.ok(&["cursor", "set", "worker#c", "session/a", "1"]);
+            let value = bus.ok(&["cursor", "get", "worker#c", "session/a"]);
             if value.trim() != "2" {
                 return Err(format!("the cursor went backwards: {value:?}"));
             }
         }
         "read-is-not-destructive" => {
-            bus.publish("group/a", "one");
-            bus.publish("group/a", "two");
-            let first = bus.ok(&["read", "group/a", "--from-start"]);
-            let second = bus.ok(&["read", "group/a", "--from-start"]);
+            bus.publish("session/a", "one");
+            bus.publish("session/a", "two");
+            let first = bus.ok(&["read", "session/a", "--from-start"]);
+            let second = bus.ok(&["read", "session/a", "--from-start"]);
             if first != second {
                 return Err("two identical reads disagreed".to_string());
             }
@@ -234,8 +269,8 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
             }
         }
         "retention-window" => {
-            bus.publish("group/a", "old one");
-            bus.publish("group/a", "old two");
+            bus.publish("session/a", "old one");
+            bus.publish("session/a", "old two");
             bus.age_out();
             let out = bus.run(&["prune", "--retention", "1s", "--apply"]);
             if out.code != 0 {
@@ -244,7 +279,7 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
             if !out.stdout.contains("removed 2 record(s)") {
                 return Err(format!("nothing was removed: {}", out.stdout));
             }
-            let after = bus.ok(&["read", "group/a", "--from-start"]);
+            let after = bus.ok(&["read", "session/a", "--from-start"]);
             if !after.trim().is_empty() {
                 return Err(format!("records survived the window: {after}"));
             }
@@ -253,15 +288,15 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
             // A consumer that has read nothing is the case the report exists for: everything the
             // window removed is lost to it.
             for i in 0..3 {
-                bus.publish("group/a", &format!("old {i}"));
+                bus.publish("session/a", &format!("old {i}"));
             }
             bus.age_out();
-            bus.publish("group/a", "new");
+            bus.publish("session/a", "new");
             let pruned = bus.run(&["prune", "--retention", "1s", "--apply"]);
             if pruned.code != 0 {
                 return Err(format!("prune failed: {}", pruned.stderr));
             }
-            let positioned = bus.run(&["cursor", "set", "worker#c", "group/a", "0"]);
+            let positioned = bus.run(&["cursor", "set", "worker#c", "session/a", "0"]);
             if positioned.code != 0 {
                 return Err(format!("cursor set failed: {}", positioned.stderr));
             }
@@ -270,14 +305,14 @@ fn run_case(bus: &Bus, name: &str) -> Result<(), String> {
             if !consumers.contains("\"dropped\":3") {
                 return Err(format!("the loss was not reported: {consumers}"));
             }
-            let relaxed = bus.run(&["read", "group/a", "--from-start"]);
+            let relaxed = bus.run(&["read", "session/a", "--from-start"]);
             if !relaxed
                 .stderr
                 .contains("3 record(s) are no longer retained")
             {
                 return Err(format!("no gap warning: {}", relaxed.stderr));
             }
-            let strict = bus.run(&["read", "group/a", "--from-start", "--strict"]);
+            let strict = bus.run(&["read", "session/a", "--from-start", "--strict"]);
             if strict.code != 1 {
                 return Err(format!("--strict did not refuse: {:?}", strict.code));
             }
